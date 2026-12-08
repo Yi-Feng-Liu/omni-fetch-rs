@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  CheckCircle2, CircleAlert, Download, ExternalLink, FolderOpen, Instagram,
+  CheckCircle2, CircleAlert, Download, ExternalLink, FolderOpen, Instagram, PlaySquare,
   Globe2, LoaderCircle, Music2, RefreshCw, RotateCcw, Settings2, ShieldCheck, Square,
   Video, Youtube,
 } from "lucide-react";
 import { api } from "./api";
 import type {
-  AppSettings, BrowserSource, DownloadTask, EngineInfo, MediaAnalysis, OutputFormat,
+  AppSettings, BrowserSource, DownloadTask, EngineInfo, MediaAnalysis, OutputFormat, Platform,
   ProgressEvent,
 } from "./types";
 
@@ -23,6 +23,13 @@ const statusText: Record<DownloadTask["status"], string> = {
   queued: "等待中", analyzing: "分析中", downloading: "下載中", converting: "轉檔中",
   completed: "已完成", failed: "失敗", cancelled: "已取消",
 };
+
+const platformModes = {
+  instagram: { label: "Instagram", icon: Instagram, placeholder: "貼上 Instagram 貼文或 Reels 網址…", description: "PHOTOS · CAROUSELS · REELS" },
+  youtube: { label: "YouTube", icon: Youtube, placeholder: "貼上 YouTube 影片或 Shorts 網址…", description: "VIDEOS · SHORTS · MP3" },
+  patreon: { label: "Patreon", icon: PlaySquare, placeholder: "貼上 Patreon 影片貼文網址…", description: "" },
+  web: { label: "一般網頁", icon: Globe2, placeholder: "貼上影片網頁或 .m3u8 網址…", description: "WEB VIDEO · HLS · M3U8" },
+} satisfies Record<Platform, { label: string; icon: typeof Instagram; placeholder: string; description: string }>;
 
 function errorText(error: unknown) {
   if (typeof error === "string") return error;
@@ -48,9 +55,7 @@ function taskHasMeasuredProgress(task: DownloadTask) {
 }
 
 function platformLabel(platform: MediaAnalysis["platform"]) {
-  if (platform === "youtube") return "YOUTUBE";
-  if (platform === "instagram") return "INSTAGRAM";
-  return "一般網頁";
+  return platformModes[platform].label.toUpperCase();
 }
 
 export default function App() {
@@ -68,6 +73,7 @@ export default function App() {
   const [showNotice, setShowNotice] = useState(false);
   const [engine, setEngine] = useState<EngineInfo>();
   const [updating, setUpdating] = useState(false);
+  const mode = platformModes[settings.platformMode];
 
   useEffect(() => {
     Promise.all([api.settings(), api.engineInfo()])
@@ -132,6 +138,7 @@ export default function App() {
       const task = await api.enqueue({
         url: analysis.url,
         platform: analysis.platform,
+        patreonVersion: analysis.patreonVersion,
         sourcePageUrl: analysis.platform === "web" ? sourcePageUrl.trim() || undefined : undefined,
         outputFilename: analysis.platform === "web" ? outputFilename.trim() || undefined : undefined,
         browserSource: settings.browserSource,
@@ -220,17 +227,19 @@ export default function App() {
       <main>
         <section className="hero">
           <div className="mode-switch" aria-label="下載平台">
-            <button className={settings.platformMode === "instagram" ? "active" : ""} onClick={() => void changePlatformMode("instagram")}><Instagram size={17} />Instagram</button>
-            <button className={settings.platformMode === "youtube" ? "active" : ""} onClick={() => void changePlatformMode("youtube")}><Youtube size={18} />YouTube</button>
-            <button className={settings.platformMode === "web" ? "active" : ""} onClick={() => void changePlatformMode("web")}><Globe2 size={18} />一般網頁</button>
+            {(Object.keys(platformModes) as Platform[]).map((id) => {
+              const { label, icon: Icon } = platformModes[id];
+              const active = settings.platformMode === id;
+              return <button key={id} className={active ? "active" : ""} aria-pressed={active} onClick={() => void changePlatformMode(id)}><Icon size={17} />{label}</button>;
+            })}
           </div>
-          <div className="eyebrow">{settings.platformMode === "instagram" ? "PHOTOS · CAROUSELS · REELS" : settings.platformMode === "youtube" ? "VIDEOS · SHORTS · MP3" : "WEB VIDEO · HLS · M3U8"}</div>
+          {mode.description && <div className="eyebrow">{mode.description}</div>}
           <h1>貼上連結，<em>帶走你要的內容。</em></h1>
           <p>下載圖片、影片或轉成高品質 MP3。簡單、快速，檔案留在你的電腦。</p>
           <div className="url-box">
             <input aria-label="媒體網址" value={url} onChange={(e) => setUrl(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") void analyze(); }}
-              placeholder={settings.platformMode === "instagram" ? "貼上 Instagram 貼文或 Reels 網址…" : settings.platformMode === "youtube" ? "貼上 YouTube 影片或 Shorts 網址…" : "貼上影片網頁或 .m3u8 網址…"} />
+              placeholder={mode.placeholder} />
             <button className="primary" disabled={busy || !url.trim()} onClick={() => void analyze()}>
               {busy ? <LoaderCircle className="spin" size={19} /> : <Download size={19} />} 分析連結
             </button>
@@ -247,7 +256,7 @@ export default function App() {
         {analysis && <section className="analysis card">
           {analysis.thumbnail ? <img src={analysis.thumbnail} alt="媒體縮圖" /> : <div className="thumb-placeholder"><Video /></div>}
           <div className="analysis-body">
-            <div className="platform">{platformLabel(analysis.platform)}{analysis.isCarousel && ` · ${analysis.items.length} 個項目`}</div>
+            <div className="platform">{platformLabel(analysis.platform)}{analysis.patreonVersion === "preview" && ` · 預覽${analysis.durationSeconds ? ` · ${Math.round(analysis.durationSeconds)} 秒` : ""}`}{analysis.isCarousel && ` · ${analysis.items.length} 個項目`}</div>
             <h2>{analysis.title}</h2>
             {analysis.uploader && <p>{analysis.uploader}</p>}
             <div className="options">
@@ -274,7 +283,7 @@ export default function App() {
               <div className={`task-icon ${task.status}`}>{task.status === "completed" ? <CheckCircle2 /> : task.request.outputFormat === "mp3" ? <Music2 /> : <Video />}</div>
               <div className="task-content">
                 <div className="task-title"><strong>{task.title}</strong><span className={task.status}>{statusText[task.status]}</span></div>
-                <div className="task-meta">{task.request.outputFormat.toUpperCase()} · {bytes(task.downloadedBytes)}{task.totalBytes ? ` / ${bytes(task.totalBytes)}` : ""}{task.speed ? ` · ${task.speed}` : ""}{task.eta ? ` · 剩餘 ${task.eta}` : ""}{taskIsActive(task) && !taskHasMeasuredProgress(task) ? " · 等待下載資料…" : ""}</div>
+                <div className="task-meta">{task.request.outputFormat.toUpperCase()}{task.request.patreonVersion === "preview" && " · 預覽"} · {bytes(task.downloadedBytes)}{task.totalBytes ? ` / ${bytes(task.totalBytes)}` : ""}{task.speed ? ` · ${task.speed}` : ""}{task.eta ? ` · 剩餘 ${task.eta}` : ""}{taskIsActive(task) && !taskHasMeasuredProgress(task) ? " · 等待下載資料…" : ""}</div>
                 {task.error && <div className="task-error">{task.error}</div>}
                 {taskIsActive(task) && <div className={`progress ${taskHasMeasuredProgress(task) ? "" : "indeterminate"}`}><i style={{ width: `${Math.max(2, task.percent)}%` }} /></div>}
                 {task.outputs.length > 0 && <div className="outputs">{task.outputs.map((item) => <button key={item} onClick={() => void api.openFolder(item)}><ExternalLink size={13} />{item.split(/[\\/]/).at(-1)}</button>)}</div>}

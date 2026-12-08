@@ -1,6 +1,6 @@
 # Omni Fetch
 
-Omni Fetch 是一個 Windows 10/11 x64 桌面下載器，以 Rust、Tauri 2、React 與 TypeScript 製作。介面可切換 Instagram／YouTube／一般網頁模式；Instagram 由 gallery-dl 處理圖片、輪播與 Reels，YouTube 與一般網頁由 yt-dlp 處理影片、HLS（`.m3u8`）、MP4 與 MP3。
+Omni Fetch 是一個 Windows 10/11 x64 桌面下載器，以 Rust、Tauri 2、React 與 TypeScript 製作。Instagram 由 gallery-dl 處理圖片、輪播與 Reels。YouTube、Patreon 和一般網頁使用 yt-dlp 處理媒體。
 
 > 僅可下載你擁有、已獲授權或平台允許取得的內容。Omni Fetch 不繞過 DRM、付費牆或平台存取控制。
 
@@ -34,6 +34,7 @@ pnpm tauri build
 - 下載時顯示即時百分比、速度與剩餘時間；下載引擎尚未提供可量測進度時會顯示持續動畫。
 - 可選擇不登入、Chrome、Edge，或由瀏覽器擴充功能匯出的 Netscape `cookies.txt`。
 - 一般網頁模式接受影片頁面或直接的 `.m3u8`；若 CDN 驗證 Referer，可在「來源頁網址」填入實際播放影片的網頁。
+- 在 Patreon 或一般網頁模式貼上單篇 Patreon 影片貼文。能觀看完整版時優先下載完整版，只有公開預覽時可下載標有「預覽」的 MP4。會員影片使用設定中選擇的 Patreon 登入來源。
 - 已知的 `18porn.cc/video/{id}.html` 網址會先自動轉成對應 CDN `.m3u8`，並自動補上原影片頁 Referer；不符合規則時才交由通用解析器處理。
 - 一般網頁分析完成後可自訂儲存檔名；副檔名依 MP4、MP3 或原始格式自動決定。
 - App 使用 `cookies.txt` 時只保存檔案路徑，不複製、顯示或記錄 Cookie 內容。

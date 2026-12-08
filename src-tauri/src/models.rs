@@ -5,7 +5,15 @@ use serde::{Deserialize, Serialize};
 pub enum Platform {
     Youtube,
     Instagram,
+    Patreon,
     Web,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PatreonVersion {
+    Full,
+    Preview,
 }
 
 impl Default for Platform {
@@ -78,6 +86,8 @@ pub struct MediaItem {
 pub struct MediaAnalysis {
     pub url: String,
     pub platform: Platform,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patreon_version: Option<PatreonVersion>,
     pub title: String,
     pub thumbnail: Option<String>,
     pub uploader: Option<String>,
@@ -93,6 +103,8 @@ pub struct MediaAnalysis {
 pub struct DownloadRequest {
     pub url: String,
     pub platform: Platform,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patreon_version: Option<PatreonVersion>,
     #[serde(default)]
     pub source_page_url: Option<String>,
     #[serde(default)]

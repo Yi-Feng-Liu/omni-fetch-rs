@@ -1,4 +1,5 @@
-export type Platform = "youtube" | "instagram" | "web";
+export type Platform = "youtube" | "instagram" | "patreon" | "web";
+export type PatreonVersion = "full" | "preview";
 export type BrowserSource = "none" | "chrome" | "edge" | "cookiesFile";
 export type OutputFormat = "mp4" | "mp3" | "original";
 export type TaskStatus =
@@ -30,6 +31,7 @@ export interface MediaItem {
 export interface MediaAnalysis {
   url: string;
   platform: Platform;
+  patreonVersion?: PatreonVersion;
   title: string;
   thumbnail?: string;
   uploader?: string;
@@ -43,6 +45,7 @@ export interface MediaAnalysis {
 export interface DownloadRequest {
   url: string;
   platform: Platform;
+  patreonVersion?: PatreonVersion;
   sourcePageUrl?: string;
   outputFilename?: string;
   browserSource: BrowserSource;

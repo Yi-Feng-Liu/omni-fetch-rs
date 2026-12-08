@@ -9,6 +9,56 @@ pub fn friendly_error_for_request(
     if text.contains("drm") {
         return "此影片受到 DRM 保護，Omni Fetch 不支援下載或繞過保護。".into();
     }
+    if platform == Platform::Patreon {
+        if text.contains("cookie")
+            && [
+                "decrypt",
+                "could not copy",
+                "permission",
+                "invalid",
+                "failed to load",
+                "does not look like",
+            ]
+            .iter()
+            .any(|reason| text.contains(reason))
+        {
+            return friendly_error(stderr);
+        }
+        if text.contains("does not have access")
+            || text.contains("do not have access")
+            || [
+                "login required",
+                "401",
+                "authenticationerror",
+                "redirect to login",
+                "patron-only",
+                "sign in",
+            ]
+            .iter()
+            .any(|reason| text.contains(reason))
+        {
+            return "這篇 Patreon 貼文需要觀看權限。請在設定中選擇已登入且可觀看該貼文的登入來源。"
+                .into();
+        }
+        if [
+            "no supported media found",
+            "no video formats",
+            "unsupported url",
+            "no suitable extractor",
+        ]
+        .iter()
+        .any(|reason| text.contains(reason))
+        {
+            return "這篇 Patreon 貼文沒有可解析的影片。".into();
+        }
+        if ["403", "forbidden", "cloudflare"]
+            .iter()
+            .any(|reason| text.contains(reason))
+        {
+            return "Patreon 或影片伺服器拒絕存取。請確認登入來源後重新分析。".into();
+        }
+        return "無法讀取 Patreon 影片。請確認網路連線，或更新下載引擎後再試。".into();
+    }
     if platform == Platform::Web
         && (text.contains("403")
             || text.contains("forbidden")
@@ -90,6 +140,28 @@ pub fn friendly_error(stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_patreon_login_from_missing_media() {
+        let login = friendly_error_for_request(
+            "You do not have access to this post",
+            Platform::Patreon,
+            false,
+        );
+        assert!(login.contains("觀看權限"));
+        let missing = friendly_error_for_request(
+            "No supported media found in this post",
+            Platform::Patreon,
+            false,
+        );
+        assert!(missing.contains("沒有可解析的影片"));
+        let denied = friendly_error_for_request(
+            "403 https://stream.mux.com/demo.m3u8?token=secret",
+            Platform::Patreon,
+            true,
+        );
+        assert!(!denied.contains("secret"));
+    }
     #[test]
     fn maps_cookie_failure() {
         assert!(friendly_error("ERROR: could not copy Chrome cookie database").contains("Cookie"));

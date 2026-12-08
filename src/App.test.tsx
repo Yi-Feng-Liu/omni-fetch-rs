@@ -88,6 +88,30 @@ describe("App", () => {
     expect(screen.getByLabelText("來源頁網址")).toBeInTheDocument();
   });
 
+  it("shows the Patreon preview duration and queues the selected version by post URL", async () => {
+    const post = "https://www.patreon.com/creator/posts/my-video-123";
+    analyze.mockResolvedValue({
+      ...webMedia, url: post, platform: "patreon", title: "Patreon clip",
+      patreonVersion: "preview", durationSeconds: 30, supportedOutputs: ["mp4"],
+    });
+    enqueue.mockResolvedValue({
+      id: "task-patreon", request: { outputFormat: "mp4", patreonVersion: "preview" },
+      title: "Patreon clip", platform: "patreon", status: "queued", percent: 0, outputs: [],
+    });
+    render(<App />);
+    await act(async () => undefined);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Patreon" })); });
+    expect(screen.getByPlaceholderText(/Patreon 影片貼文/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("媒體網址"), { target: { value: post } });
+    fireEvent.click(screen.getByRole("button", { name: /分析連結/ }));
+    expect(await screen.findByText(/預覽 · 30 秒/)).toBeInTheDocument();
+    expect(analyze).toHaveBeenCalledWith(expect.objectContaining({ url: post, platform: "patreon" }));
+    fireEvent.click(screen.getByRole("button", { name: /加入下載佇列/ }));
+    await waitFor(() => expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      url: post, platform: "patreon", patreonVersion: "preview", outputFormat: "mp4",
+    })));
+  });
+
   it("passes the source page through analysis and download", async () => {
     analyze.mockResolvedValue(webMedia);
     enqueue.mockResolvedValue({

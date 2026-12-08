@@ -69,6 +69,13 @@ pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String
             parsed.set_query(None);
             parsed.set_fragment(None);
         }
+        Platform::Patreon => {
+            if patreon_post_id(&parsed).is_none() {
+                return Err("請貼上單篇 Patreon 影片貼文的網址。".into());
+            }
+            let _ = parsed.set_scheme("https");
+            parsed.set_fragment(None);
+        }
         Platform::Web => {
             if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
                 return Err("一般網頁模式只接受公開的 http 或 https 網址。".into());
@@ -82,6 +89,47 @@ pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String
         }
     }
     Ok(parsed)
+}
+
+pub fn patreon_post_id(url: &Url) -> Option<&str> {
+    if !matches!(url.host_str(), Some("patreon.com" | "www.patreon.com")) || url.port().is_some() {
+        return None;
+    }
+    let segments: Vec<_> = url.path().strip_prefix('/')?.trim_end_matches('/').split('/').collect();
+    let slug = match segments.as_slice() {
+        ["posts", slug] => *slug,
+        [creator, "posts", slug] if !creator.is_empty() => *slug,
+        _ => return None,
+    };
+    if !slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+        return None;
+    }
+    let id = slug.rsplit('-').next()?;
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+}
+
+pub fn platform_for_url(platform: Platform, url: &Url) -> Platform {
+    if platform == Platform::Web && patreon_post_id(url).is_some() {
+        Platform::Patreon
+    } else {
+        platform
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn detects_only_patreon_post_urls_in_web_mode() {
+    for link in ["https://www.patreon.com/creator/posts/some-title-123?foo=1", "https://patreon.com/posts/123/"] {
+        let url = validate_media_url(link, Platform::Patreon).unwrap();
+        assert_eq!(patreon_post_id(&url), Some("123"));
+        assert_eq!(platform_for_url(Platform::Web, &url), Platform::Patreon);
+        assert_eq!(platform_for_url(Platform::Instagram, &url), Platform::Instagram);
+    }
+    for link in ["https://www.patreon.com/creator/posts", "https://patreon.com/posts/trailer", "https://patreon.com.other.test/posts/123", "https://www.patreon.com/posts/123/edit"] {
+        assert!(validate_media_url(link, Platform::Patreon).is_err());
+        let url = Url::parse(link).unwrap();
+        assert_eq!(platform_for_url(Platform::Web, &url), Platform::Web);
+    }
 }
 
 pub fn validate_source_page_url(input: Option<&str>) -> Result<Option<String>, String> {

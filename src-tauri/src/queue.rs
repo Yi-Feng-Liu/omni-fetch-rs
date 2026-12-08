@@ -1,21 +1,26 @@
 use crate::{
     errors::friendly_error_for_request,
-    models::{DownloadRequest, DownloadTask, OutputFormat, Platform, ProgressEvent, TaskStatus},
+    models::{
+        BrowserSource, DownloadRequest, DownloadTask, OutputFormat, PatreonVersion, Platform,
+        ProgressEvent, TaskStatus,
+    },
+    patreon,
     progress::{parse_item, parse_output, parse_progress, ParsedProgress},
     tools,
     validation::{
-        resolve_web_media_url, safe_title, validate_cookie_file, validate_media_url,
-        validate_output_directory, validate_output_filename, validate_source_page_url,
+        patreon_post_id, platform_for_url, resolve_web_media_url, safe_title, validate_cookie_file,
+        validate_media_url, validate_output_directory, validate_output_filename, validate_source_page_url,
     },
 };
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
 use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::Child,
+    process::{Child, Command},
     sync::{mpsc, RwLock},
 };
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -74,8 +79,20 @@ pub async fn enqueue(
     state: &AppState,
     mut request: DownloadRequest,
 ) -> Result<DownloadTask, String> {
-    let platform = request.platform;
-    let canonical_url = validate_media_url(&request.url, platform)?;
+    let mut canonical_url = validate_media_url(&request.url, request.platform)?;
+    let platform = platform_for_url(request.platform, &canonical_url);
+    if platform == Platform::Patreon {
+        canonical_url = validate_media_url(&request.url, platform)?;
+        if request.patreon_version.is_none() {
+            return Err("請先分析 Patreon 貼文，再加入下載佇列。".into());
+        }
+        if request.output_format != OutputFormat::Mp4 {
+            return Err("Patreon 影片支援 MP4 輸出。".into());
+        }
+    } else {
+        request.patreon_version = None;
+    }
+    request.platform = platform;
     if platform == Platform::Web {
         let source_page_url = validate_source_page_url(request.source_page_url.as_deref())?;
         let (media_url, source_page_url) = resolve_web_media_url(canonical_url, source_page_url)?;
@@ -190,7 +207,10 @@ pub fn start_worker(app: AppHandle, state: AppState, mut receiver: mpsc::Receive
     });
 }
 
-fn ytdlp_download_args(request: &DownloadRequest) -> Result<Vec<String>, String> {
+fn ytdlp_download_args(
+    request: &DownloadRequest,
+    preview_manifest: Option<&Url>,
+) -> Result<Vec<String>, String> {
     let output_dir = validate_output_directory(&request.output_directory)?;
     let template: PathBuf = if request.platform == Platform::Web {
         request
@@ -200,6 +220,11 @@ fn ytdlp_download_args(request: &DownloadRequest) -> Result<Vec<String>, String>
             .transpose()?
             .map(|filename| output_dir.join(format!("{filename}.%(ext)s")))
             .unwrap_or_else(|| output_dir.join("%(title).120B [%(id)s].%(ext)s"))
+    } else if preview_manifest.is_some() {
+        let post = validate_media_url(&request.url, Platform::Patreon)?;
+        let id = patreon_post_id(&post).ok_or("Patreon 網址缺少有效的貼文識別碼。")?;
+        let title = safe_title(request.title.as_deref().unwrap_or("Patreon 貼文")).replace('%', "%%");
+        output_dir.join(format!("{title} [{id}]-preview.%(ext)s"))
     } else {
         output_dir.join("%(title).120B [%(id)s].%(ext)s")
     };
@@ -210,7 +235,9 @@ fn ytdlp_download_args(request: &DownloadRequest) -> Result<Vec<String>, String>
         "--print".into(), "after_move:OF_FILE|%(filepath)s".into(),
         "--output".into(), template.to_string_lossy().to_string(),
     ];
-    if request.platform == Platform::Web {
+    if preview_manifest.is_some() {
+        args.extend(["--referer".into(), patreon::REFERER.into()]);
+    } else if request.platform == Platform::Web {
         if let Some(source_page_url) = validate_source_page_url(request.source_page_url.as_deref())?
         {
             args.push("--referer".into());
@@ -220,16 +247,25 @@ fn ytdlp_download_args(request: &DownloadRequest) -> Result<Vec<String>, String>
     args.push("--no-playlist".into());
     match request.output_format {
         OutputFormat::Mp4 => {
-            let selector = request
+            let mut selector = request
                 .quality_height
                 .map(|height| format!("bv*[height<={height}]+ba/b[height<={height}]"))
                 .unwrap_or_else(|| "bv*+ba/b".into());
+            if request.platform == Platform::Patreon {
+                let video_only = request.quality_height
+                    .map(|height| format!("/bv[height<={height}]"))
+                    .unwrap_or_else(|| "/bv".into());
+                selector.push_str(&video_only);
+            }
             args.extend([
                 "--format".into(),
                 selector,
                 "--merge-output-format".into(),
                 "mp4".into(),
             ]);
+            if request.platform == Platform::Patreon {
+                args.extend(["--remux-video".into(), "mp4".into()]);
+            }
         }
         OutputFormat::Mp3 => args.extend([
             "--extract-audio".into(),
@@ -240,7 +276,7 @@ fn ytdlp_download_args(request: &DownloadRequest) -> Result<Vec<String>, String>
         ]),
         OutputFormat::Original => {}
     }
-    args.push(request.url.clone());
+    args.push(preview_manifest.map(Url::as_str).unwrap_or(&request.url).to_owned());
     Ok(args)
 }
 
@@ -259,33 +295,53 @@ fn gallery_download_args(request: &DownloadRequest) -> Result<Vec<String>, Strin
     ])
 }
 
+async fn prepare_download(
+    app: &AppHandle,
+    request: &DownloadRequest,
+    url: &Url,
+) -> Result<(Command, Vec<String>), String> {
+    if request.platform == Platform::Instagram {
+        let command = tools::gallery_command(
+            app, request.browser_source, request.cookie_file_path.as_deref(),
+        )?;
+        return Ok((command, gallery_download_args(request)?));
+    }
+    let mut browser = request.browser_source;
+    let mut cookies = request.cookie_file_path.as_deref();
+    let preview = match request.patreon_version {
+        Some(PatreonVersion::Full) => {
+            patreon::probe_full(app, url, browser, cookies).await?;
+            None
+        }
+        Some(PatreonVersion::Preview) => {
+            browser = BrowserSource::None;
+            cookies = None;
+            Some(patreon::fetch_preview(url).await?.ok_or(patreon::NO_PREVIEW)?)
+        }
+        None => None,
+    };
+    let command = tools::ytdlp_command(app, browser, cookies)?;
+    let args = ytdlp_download_args(request, preview.as_ref().map(|preview| &preview.manifest))?;
+    Ok((command, args))
+}
+
 async fn run_job(app: &AppHandle, state: &AppState, job: Job) {
     let platform = job.request.platform;
-    if let Err(error) = validate_media_url(&job.request.url, platform) {
-        publish(app, state, &job.id, |task| {
-            task.status = TaskStatus::Failed;
-            task.error = Some(error);
-        })
-        .await;
-        return;
-    }
     publish(app, state, &job.id, |task| {
         task.status = TaskStatus::Analyzing
     })
     .await;
-    let command_and_args = match platform {
-        Platform::Youtube | Platform::Web => tools::ytdlp_command(
-            app,
-            job.request.browser_source,
-            job.request.cookie_file_path.as_deref(),
-        )
-        .and_then(|command| ytdlp_download_args(&job.request).map(|args| (command, args))),
-        Platform::Instagram => tools::gallery_command(
-            app,
-            job.request.browser_source,
-            job.request.cookie_file_path.as_deref(),
-        )
-        .and_then(|command| gallery_download_args(&job.request).map(|args| (command, args))),
+    let command_and_args = tokio::select! {
+        biased;
+        _ = job.token.cancelled() => {
+            publish(app, state, &job.id, |task| task.status = TaskStatus::Cancelled).await;
+            state.cancellations.write().await.remove(&job.id);
+            return;
+        }
+        prepared = async {
+            let url = validate_media_url(&job.request.url, platform)?;
+            prepare_download(app, &job.request, &url).await
+        } => prepared,
     };
     let (mut command, args) = match command_and_args {
         Ok(value) => value,
@@ -295,6 +351,7 @@ async fn run_job(app: &AppHandle, state: &AppState, job: Job) {
                 task.error = Some(error);
             })
             .await;
+            state.cancellations.write().await.remove(&job.id);
             return;
         }
     };
@@ -457,6 +514,7 @@ mod tests {
         DownloadRequest {
             url: "https://youtu.be/test".into(),
             platform: Platform::Youtube,
+            patreon_version: None,
             source_page_url: None,
             output_filename: None,
             browser_source: Default::default(),
@@ -470,7 +528,7 @@ mod tests {
     }
     #[test]
     fn builds_mp4_arguments_without_shell_text() {
-        let args = ytdlp_download_args(&request(OutputFormat::Mp4)).unwrap();
+        let args = ytdlp_download_args(&request(OutputFormat::Mp4), None).unwrap();
         assert!(args.contains(&"--progress".to_string()));
         assert!(args.contains(&"--progress-delta".to_string()));
         assert!(args.contains(&"bv*[height<=1080]+ba/b[height<=1080]".to_string()));
@@ -478,7 +536,7 @@ mod tests {
     }
     #[test]
     fn builds_mp3_arguments() {
-        let args = ytdlp_download_args(&request(OutputFormat::Mp3)).unwrap();
+        let args = ytdlp_download_args(&request(OutputFormat::Mp3), None).unwrap();
         assert!(args.contains(&"--extract-audio".to_string()));
         assert!(args.contains(&"--audio-quality".to_string()));
     }
@@ -498,7 +556,7 @@ mod tests {
         value.url = "https://cdn.example.com/video/master.m3u8".into();
         value.platform = Platform::Web;
         value.source_page_url = Some("https://example.com/watch/123".into());
-        let args = ytdlp_download_args(&value).unwrap();
+        let args = ytdlp_download_args(&value, None).unwrap();
         let position = args.iter().position(|arg| arg == "--referer").unwrap();
         assert_eq!(args[position + 1], "https://example.com/watch/123");
         assert_eq!(args.last().unwrap(), &value.url);
@@ -510,13 +568,80 @@ mod tests {
         value.url = "https://cdn.example.com/video/master.m3u8".into();
         value.platform = Platform::Web;
         value.output_filename = Some("My video.mp4".into());
-        let args = ytdlp_download_args(&value).unwrap();
+        let args = ytdlp_download_args(&value, None).unwrap();
         let position = args.iter().position(|arg| arg == "--output").unwrap();
         assert!(args[position + 1].ends_with("My video.%(ext)s"));
 
         value.platform = Platform::Youtube;
-        let args = ytdlp_download_args(&value).unwrap();
+        let args = ytdlp_download_args(&value, None).unwrap();
         let position = args.iter().position(|arg| arg == "--output").unwrap();
         assert!(args[position + 1].contains("%(title).120B"));
+    }
+
+    #[test]
+    fn patreon_download_uses_the_selected_source() {
+        let mut value = request(OutputFormat::Mp4);
+        value.url = "https://www.patreon.com/creator/posts/my-post-123".into();
+        value.platform = Platform::Patreon;
+        value.title = Some("100% clip".into());
+        value.patreon_version = Some(PatreonVersion::Preview);
+        for token in ["first", "renewed"] {
+            let manifest = Url::parse(&format!("https://stream.mux.com/demo.m3u8?token={token}")).unwrap();
+            let args = ytdlp_download_args(&value, Some(&manifest)).unwrap();
+            assert!(args.iter().any(|arg| arg.ends_with("100%% clip [123]-preview.%(ext)s")));
+            assert!(args.windows(2).any(|pair| pair == ["--referer", patreon::REFERER]));
+            assert!(args.windows(2).any(|pair| pair == ["--remux-video", "mp4"]));
+            assert_eq!(args.last().unwrap(), manifest.as_str());
+        }
+        value.patreon_version = Some(PatreonVersion::Full);
+        let args = ytdlp_download_args(&value, None).unwrap();
+        assert!(!args.iter().any(|arg| arg.contains("-preview")));
+        assert_eq!(args.last(), Some(&value.url));
+    }
+
+    #[tokio::test]
+    async fn a_patreon_retry_keeps_the_post_url_and_preview_choice() {
+        let (state, mut receiver) = create();
+        let mut value = request(OutputFormat::Mp4);
+        value.url = "https://www.patreon.com/creator/posts/my-post-123".into();
+        value.platform = Platform::Web;
+        value.patreon_version = Some(PatreonVersion::Preview);
+        let task = enqueue(&state, value.clone()).await.unwrap();
+        assert_eq!(task.platform, Platform::Patreon);
+        let original = receiver.recv().await.unwrap();
+        assert_eq!(original.request.url, value.url);
+        state.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::Failed;
+        let retried = retry(&state, &task.id).await.unwrap();
+        assert_eq!(retried.request.url, value.url);
+        assert_eq!(retried.request.patreon_version, Some(PatreonVersion::Preview));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network access, prepared sidecars and a Patreon post with a public preview"]
+    async fn downloads_live_patreon_preview() {
+        let input = std::env::var("OMNI_FETCH_PATREON_SMOKE_URL").expect("set the smoke-test post URL");
+        let post = validate_media_url(&input, Platform::Patreon).unwrap();
+        let preview = patreon::fetch_preview(&post).await.unwrap().expect("post offers a preview");
+        let output = tempfile::tempdir().unwrap();
+        let binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let mut value = request(OutputFormat::Mp4);
+        value.platform = Platform::Patreon;
+        value.patreon_version = Some(PatreonVersion::Preview);
+        value.url = post.to_string();
+        value.output_directory = output.path().display().to_string();
+        let result = Command::new(binaries.join("yt-dlp.exe"))
+            .args(["--ignore-config", "--no-update", "--socket-timeout", "15", "--retries", "0", "--ffmpeg-location"])
+            .arg(&binaries)
+            .args(ytdlp_download_args(&value, Some(&preview.manifest)).unwrap())
+            .output().await.unwrap();
+        assert!(result.status.success(), "yt-dlp exited with {}", result.status);
+        let file = std::fs::read_dir(output.path()).unwrap().next().unwrap().unwrap().path();
+        assert!(file.to_string_lossy().ends_with("-preview.mp4"));
+        let probe = Command::new(binaries.join("ffprobe.exe"))
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+            .arg(file).output().await.unwrap();
+        assert!(probe.status.success());
+        let duration: f64 = String::from_utf8(probe.stdout).unwrap().trim().parse().unwrap();
+        assert!((duration - preview.duration.expect("preview metadata duration")).abs() < 1.0, "MP4 duration was {duration}s");
     }
 }

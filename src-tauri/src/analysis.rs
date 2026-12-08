@@ -1,8 +1,12 @@
 use crate::{
     errors::{friendly_error, friendly_error_for_request},
-    models::{AnalyzeRequest, MediaAnalysis, MediaItem, OutputFormat, Platform, QualityOption},
-    tools,
-    validation::{resolve_web_media_url, validate_media_url, validate_source_page_url},
+    models::{
+        AnalyzeRequest, BrowserSource, MediaAnalysis, MediaItem, OutputFormat, Platform, QualityOption,
+    },
+    patreon, tools,
+    validation::{
+        platform_for_url, resolve_web_media_url, validate_media_url, validate_source_page_url,
+    },
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -10,10 +14,17 @@ use tauri::AppHandle;
 use tokio::time::{timeout, Duration};
 
 pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAnalysis, String> {
-    let platform = request.platform;
-    let parsed = validate_media_url(&request.url, platform)?;
+    let parsed = validate_media_url(&request.url, request.platform)?;
+    let platform = platform_for_url(request.platform, &parsed);
     if platform == Platform::Instagram {
         return analyze_instagram(app, request, parsed.to_string()).await;
+    }
+    if platform == Platform::Patreon {
+        let post = validate_media_url(&request.url, platform)?;
+        let (version, json) = patreon::analyze(app, &post, &request).await?;
+        let mut result = from_json(post.to_string(), platform, &json)?;
+        result.patreon_version = Some(version);
+        return Ok(result);
     }
     let (media_url, source_page_url) = if platform == Platform::Web {
         let source_page_url = validate_source_page_url(request.source_page_url.as_deref())?;
@@ -21,18 +32,33 @@ pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAn
     } else {
         (parsed, None)
     };
-    let has_source_page = source_page_url.is_some();
-    let mut command = tools::ytdlp_command(
+    let json = probe_video(
         app,
+        platform,
+        media_url.as_str(),
+        source_page_url.as_deref(),
         request.browser_source,
         request.cookie_file_path.as_deref(),
-    )?;
+    )
+    .await?;
+    from_json(media_url.to_string(), platform, &json)
+}
+
+pub(crate) async fn probe_video(
+    app: &AppHandle,
+    platform: Platform,
+    url: &str,
+    source_page_url: Option<&str>,
+    browser_source: BrowserSource,
+    cookie_file_path: Option<&str>,
+) -> Result<Value, String> {
+    let mut command = tools::ytdlp_command(app, browser_source, cookie_file_path)?;
     if let Some(source_page_url) = source_page_url {
         command.arg("--referer").arg(source_page_url);
     }
     command.args(["--dump-single-json", "--skip-download", "--no-warnings"]);
     command.arg("--no-playlist");
-    command.arg(media_url.as_str());
+    command.arg(url);
     let output = timeout(Duration::from_secs(90), command.output())
         .await
         .map_err(|_| "分析逾時，請確認網路連線後重試。")?
@@ -41,7 +67,7 @@ pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAn
         return Err(friendly_error_for_request(
             &String::from_utf8_lossy(&output.stderr),
             platform,
-            has_source_page,
+            source_page_url.is_some(),
         ));
     }
     let json: Value =
@@ -65,7 +91,7 @@ pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAn
     {
         return Err("第一版不支援直播下載。".into());
     }
-    from_json(media_url.to_string(), platform, &json)
+    Ok(json)
 }
 
 async fn analyze_instagram(
@@ -177,6 +203,7 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
     Ok(MediaAnalysis {
         url,
         platform: Platform::Instagram,
+        patreon_version: None,
         title,
         thumbnail,
         uploader,
@@ -289,6 +316,7 @@ fn from_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnaly
     Ok(MediaAnalysis {
         url,
         platform,
+        patreon_version: None,
         title,
         thumbnail: string(json, "thumbnail")
             .or_else(|| items.first().and_then(|i| i.thumbnail.clone())),
@@ -297,10 +325,12 @@ fn from_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnaly
         is_carousel: items.len() > 1,
         items,
         qualities,
-        supported_outputs: if matches!(platform, Platform::Youtube | Platform::Web) {
-            vec![OutputFormat::Mp4, OutputFormat::Mp3, OutputFormat::Original]
-        } else {
-            vec![OutputFormat::Original]
+        supported_outputs: match platform {
+            Platform::Patreon => vec![OutputFormat::Mp4],
+            Platform::Youtube | Platform::Web => {
+                vec![OutputFormat::Mp4, OutputFormat::Mp3, OutputFormat::Original]
+            }
+            Platform::Instagram => vec![OutputFormat::Original],
         },
     })
 }
