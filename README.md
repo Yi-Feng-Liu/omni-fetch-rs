@@ -32,7 +32,9 @@ pnpm tauri build
 - Rust 驗證平台、URL、格式、畫質與輸出路徑後才生成 yt-dlp 參數。
 - 單一背景 worker 依序執行任務；狀態透過 `download://progress` 與 `download://state-changed` 推送。
 - 下載時顯示即時百分比、速度與剩餘時間；下載引擎尚未提供可量測進度時會顯示持續動畫。
-- 可選擇不登入、Chrome、Edge，或由瀏覽器擴充功能匯出的 Netscape `cookies.txt`。
+- 可選擇不登入、Chrome、Edge，或由瀏覽器擴充功能匯出的 Netscape `cookies.txt`。每個平台分開記住登入來源，切換平台時自動套用；0.2.3 及更早版本共用的設定會歸給 Instagram。
+- Instagram 接受單篇貼文、Reels 與分享連結（`/p/`、`/reel/`、`/tv/`、`/share/`，以及含帳號名稱的貼文網址）；不接受個人主頁。
+- 含多個項目的貼文可在分析後勾選要下載的圖片或影片，預設全選。
 - 一般網頁模式接受影片頁面或直接的 `.m3u8`；若 CDN 驗證 Referer，可在「來源頁網址」填入實際播放影片的網頁。
 - 在 Patreon 或一般網頁模式貼上單篇 Patreon 影片貼文。能觀看完整版時優先下載完整版，只有公開預覽時可下載標有「預覽」的 MP4。會員影片使用設定中選擇的 Patreon 登入來源。
 - 已知的 `18porn.cc/video/{id}.html` 網址會先自動轉成對應 CDN `.m3u8`，並自動補上原影片頁 Referer；不符合規則時才交由通用解析器處理。

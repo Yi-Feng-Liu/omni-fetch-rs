@@ -44,23 +44,9 @@ pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String
             if path.starts_with("/stories/") {
                 return Err("第一版不支援 Instagram Stories。".into());
             }
-            if !(path.starts_with("/p/")
-                || path.starts_with("/reel/")
-                || path.starts_with("/reels/"))
-            {
-                return Err("請貼上 Instagram 貼文或 Reels 網址。".into());
-            }
-            let segments: Vec<_> = parsed
-                .path_segments()
-                .into_iter()
-                .flatten()
-                .filter(|segment| !segment.is_empty())
-                .take(2)
-                .collect();
-            if segments.len() != 2 {
-                return Err("Instagram 網址缺少貼文識別碼。".into());
-            }
-            let canonical_path = format!("/{}/{}/", segments[0], segments[1]);
+            let canonical_path = instagram_post_path(&parsed).ok_or(
+                "這個網址不是單篇 Instagram 貼文（與登入或 Cookie 無關）。請貼上貼文、Reels 或分享連結，例如 instagram.com/p/…、/reel/… 或 /share/…。",
+            )?;
             let _ = parsed.set_scheme("https");
             parsed
                 .set_host(Some("www.instagram.com"))
@@ -89,6 +75,34 @@ pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String
         }
     }
     Ok(parsed)
+}
+
+/// Share codes differ from post shortcodes, so `/share/` paths are kept for gallery-dl to resolve.
+fn instagram_post_path(url: &Url) -> Option<String> {
+    let is_kind = |segment: &str| {
+        ["p", "reel", "reels", "tv"]
+            .iter()
+            .any(|kind| segment.eq_ignore_ascii_case(kind))
+    };
+    let segments: Vec<_> = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        [kind, code, ..] if is_kind(kind) => {
+            Some(format!("/{}/{code}/", kind.to_ascii_lowercase()))
+        }
+        [share, kind, code, ..] if share.eq_ignore_ascii_case("share") && is_kind(kind) => {
+            Some(format!("/share/{}/{code}/", kind.to_ascii_lowercase()))
+        }
+        [share, code] if share.eq_ignore_ascii_case("share") && !is_kind(code) => {
+            Some(format!("/share/{code}/"))
+        }
+        [_account, kind, code, ..] if is_kind(kind) => {
+            Some(format!("/{}/{code}/", kind.to_ascii_lowercase()))
+        }
+        _ => None,
+    }
 }
 
 pub fn patreon_post_id(url: &Url) -> Option<&str> {
@@ -322,6 +336,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url.as_str(), "https://www.instagram.com/p/DdEHbTEn1jz/");
+    }
+    #[test]
+    fn accepts_every_single_post_instagram_url() {
+        for (input, expected) in [
+            ("/reel/AbC_1", "/reel/AbC_1/"),
+            ("/tv/AbC_1/", "/tv/AbC_1/"),
+            ("/some.user/p/AbC_1/?img_index=2", "/p/AbC_1/"),
+            ("/some.user/reel/AbC_1/", "/reel/AbC_1/"),
+            ("/share/p/AbC_1/?igsh=token", "/share/p/AbC_1/"),
+            ("/share/reel/AbC_1", "/share/reel/AbC_1/"),
+            ("/share/AbC_1/", "/share/AbC_1/"),
+        ] {
+            let url =
+                validate_media_url(&format!("https://www.instagram.com{input}"), Platform::Instagram)
+                    .unwrap();
+            assert_eq!(url.as_str(), format!("https://www.instagram.com{expected}"));
+        }
+    }
+    #[test]
+    fn rejects_instagram_urls_that_are_not_a_single_post() {
+        for path in [
+            "/", "/some.user/", "/some.user/reels/", "/some.user/tagged/", "/p/", "/share/",
+            "/share/p/", "/stories/name/1",
+        ] {
+            assert!(
+                validate_media_url(&format!("https://www.instagram.com{path}"), Platform::Instagram)
+                    .is_err(),
+                "{path}"
+            );
+        }
     }
     #[test]
     fn rejects_unsupported_and_local_urls() {

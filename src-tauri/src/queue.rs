@@ -75,6 +75,34 @@ fn new_task(id: String, request: DownloadRequest, platform: Platform) -> Downloa
     }
 }
 
+fn normalize_selection(
+    selected: Option<Vec<usize>>,
+    item_count: Option<usize>,
+) -> Result<Option<Vec<usize>>, String> {
+    let Some(mut selected) = selected else {
+        return Ok(None);
+    };
+    selected.sort_unstable();
+    selected.dedup();
+    let (Some(&first), Some(&last)) = (selected.first(), selected.last()) else {
+        return Err("請至少選擇一個要下載的項目。".into());
+    };
+    if first == 0 || item_count.is_some_and(|count| last > count) {
+        return Err("選擇的項目無效，請重新分析後再試。".into());
+    }
+    Ok(Some(selected))
+}
+
+fn selection_range(request: &DownloadRequest) -> Option<String> {
+    request.selected_items.as_ref().map(|items| {
+        items
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
 pub async fn enqueue(
     state: &AppState,
     mut request: DownloadRequest,
@@ -127,6 +155,7 @@ pub async fn enqueue(
             return Err("選擇的影片畫質無效。".into());
         }
     }
+    request.selected_items = normalize_selection(request.selected_items, request.item_count)?;
     let id = Uuid::new_v4().to_string();
     let token = CancellationToken::new();
     let task = new_task(id.clone(), request.clone(), platform);
@@ -245,6 +274,9 @@ fn ytdlp_download_args(
         }
     }
     args.push("--no-playlist".into());
+    if let Some(range) = selection_range(request) {
+        args.extend(["--playlist-items".into(), range]);
+    }
     match request.output_format {
         OutputFormat::Mp4 => {
             let mut selector = request
@@ -282,7 +314,7 @@ fn ytdlp_download_args(
 
 fn gallery_download_args(request: &DownloadRequest) -> Result<Vec<String>, String> {
     let output_dir = validate_output_directory(&request.output_directory)?;
-    Ok(vec![
+    let mut args = vec![
         "--config-ignore".into(),
         "--no-input".into(),
         "--no-colors".into(),
@@ -291,8 +323,12 @@ fn gallery_download_args(request: &DownloadRequest) -> Result<Vec<String>, Strin
         output_dir.to_string_lossy().to_string(),
         "--Print".into(),
         "after:OF_FILE|{_path}".into(),
-        request.url.clone(),
-    ])
+    ];
+    if let Some(range) = selection_range(request) {
+        args.extend(["--range".into(), range]);
+    }
+    args.push(request.url.clone());
+    Ok(args)
 }
 
 async fn prepare_download(
@@ -410,7 +446,8 @@ async fn run_job(app: &AppHandle, state: &AppState, job: Job) {
                     if let Some(progress) = parse_progress(&line) {
                         report_progress(app, state, &job.id, progress).await;
                     } else if let Some(path) = parse_output(&line) {
-                        let expected = job.request.item_count.unwrap_or(1).max(1);
+                        let expected = job.request.selected_items.as_ref().map(Vec::len)
+                            .or(job.request.item_count).unwrap_or(1).max(1);
                         publish(app, state, &job.id, |task| {
                             if !task.outputs.contains(&path) { task.outputs.push(path); }
                             if platform == Platform::Instagram {
@@ -524,6 +561,7 @@ mod tests {
             output_directory: std::env::temp_dir().display().to_string(),
             title: None,
             item_count: Some(1),
+            selected_items: None,
         }
     }
     #[test]
@@ -548,6 +586,49 @@ mod tests {
         let args = gallery_download_args(&value).unwrap();
         assert!(args.contains(&"--directory".to_string()));
         assert!(args.contains(&"after:OF_FILE|{_path}".to_string()));
+        assert!(!args.contains(&"--range".to_string()));
+
+        value.selected_items = Some(vec![1, 3]);
+        let args = gallery_download_args(&value).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["--range", "1,3"]));
+        assert_eq!(args.last(), Some(&value.url));
+    }
+
+    #[test]
+    fn limits_ytdlp_playlists_to_the_selected_items() {
+        let mut value = request(OutputFormat::Mp4);
+        let args = ytdlp_download_args(&value, None).unwrap();
+        assert!(!args.contains(&"--playlist-items".to_string()));
+        value.selected_items = Some(vec![2, 5]);
+        let args = ytdlp_download_args(&value, None).unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["--playlist-items", "2,5"]));
+    }
+
+    #[test]
+    fn normalizes_and_rejects_invalid_selections() {
+        assert_eq!(normalize_selection(None, Some(3)).unwrap(), None);
+        assert_eq!(
+            normalize_selection(Some(vec![3, 1, 3]), Some(3)).unwrap(),
+            Some(vec![1, 3])
+        );
+        for invalid in [vec![], vec![0, 1], vec![4]] {
+            assert!(normalize_selection(Some(invalid), Some(3)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_the_selected_items() {
+        let (state, mut receiver) = create();
+        let mut value = request(OutputFormat::Original);
+        value.url = "https://www.instagram.com/share/p/demo/".into();
+        value.platform = Platform::Instagram;
+        value.item_count = Some(5);
+        value.selected_items = Some(vec![5, 2]);
+        let task = enqueue(&state, value).await.unwrap();
+        receiver.recv().await.unwrap();
+        state.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::Failed;
+        let retried = retry(&state, &task.id).await.unwrap();
+        assert_eq!(retried.request.selected_items, Some(vec![2, 5]));
     }
 
     #[test]

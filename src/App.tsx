@@ -1,21 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  CheckCircle2, CircleAlert, Download, ExternalLink, FolderOpen, Instagram, PlaySquare,
+  CheckCircle2, CircleAlert, Download, ExternalLink, FolderOpen, Image, Instagram, PlaySquare,
   Globe2, LoaderCircle, Music2, RefreshCw, RotateCcw, Settings2, ShieldCheck, Square,
   Video, Youtube,
 } from "lucide-react";
 import { api } from "./api";
 import type {
-  AppSettings, BrowserSource, DownloadTask, EngineInfo, MediaAnalysis, OutputFormat, Platform,
+  AppSettings, BrowserSource, DownloadTask, EngineInfo, LoginSource, MediaAnalysis, MediaItem, OutputFormat, Platform,
   ProgressEvent,
 } from "./types";
 
 const initialSettings: AppSettings = {
   outputDirectory: "",
   platformMode: "instagram",
-  browserSource: "none",
-  cookieFilePath: undefined,
+  logins: {},
   noticeAccepted: true,
 };
 
@@ -30,6 +29,13 @@ const platformModes = {
   patreon: { label: "Patreon", icon: PlaySquare, placeholder: "貼上 Patreon 影片貼文網址…", description: "" },
   web: { label: "一般網頁", icon: Globe2, placeholder: "貼上影片網頁或 .m3u8 網址…", description: "WEB VIDEO · HLS · M3U8" },
 } satisfies Record<Platform, { label: string; icon: typeof Instagram; placeholder: string; description: string }>;
+
+const noLogin: LoginSource = { browserSource: "none" };
+
+function isPatreonUrl(value: string) {
+  try { return ["patreon.com", "www.patreon.com"].includes(new URL(value.trim()).hostname); }
+  catch { return false; }
+}
 
 function errorText(error: unknown) {
   if (typeof error === "string") return error;
@@ -58,12 +64,19 @@ function platformLabel(platform: MediaAnalysis["platform"]) {
   return platformModes[platform].label.toUpperCase();
 }
 
+function ItemThumbnail({ item }: { item: MediaItem }) {
+  const [failed, setFailed] = useState(false);
+  if (item.thumbnail && !failed) return <img src={item.thumbnail} alt="" loading="lazy" onError={() => setFailed(true)} />;
+  return <span className="item-placeholder">{item.mediaType === "image" ? <Image /> : <Video />}</span>;
+}
+
 export default function App() {
   const [url, setUrl] = useState("");
   const [sourcePageUrl, setSourcePageUrl] = useState("");
   const [outputFilename, setOutputFilename] = useState("");
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
   const [analysis, setAnalysis] = useState<MediaAnalysis>();
+  const [selectedItems, setSelectedItems] = useState<number[]>([]);
   const [format, setFormat] = useState<OutputFormat>("mp4");
   const [quality, setQuality] = useState<number>();
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
@@ -74,6 +87,7 @@ export default function App() {
   const [engine, setEngine] = useState<EngineInfo>();
   const [updating, setUpdating] = useState(false);
   const mode = platformModes[settings.platformMode];
+  const login = settings.logins[settings.platformMode] ?? noLogin;
 
   useEffect(() => {
     Promise.all([api.settings(), api.engineInfo()])
@@ -99,6 +113,12 @@ export default function App() {
     [analysis, quality],
   );
 
+  const allItemsSelected = selectedItems.length === analysis?.items.length;
+
+  function toggleItem(index: number) {
+    setSelectedItems((current) => current.includes(index) ? current.filter((value) => value !== index) : [...current, index].sort((a, b) => a - b));
+  }
+
   function updateProgress(event: ProgressEvent) {
     setTasks((current) => current.map((task) => task.id === event.taskId ? {
       ...task,
@@ -111,6 +131,12 @@ export default function App() {
     } : task));
   }
 
+  // Web mode also accepts Patreon posts, which need the Patreon login.
+  function loginFor(mediaUrl: string) {
+    const platform = settings.platformMode === "web" && isPatreonUrl(mediaUrl) ? "patreon" : settings.platformMode;
+    return settings.logins[platform] ?? noLogin;
+  }
+
   async function analyze() {
     if (!url.trim()) return;
     setBusy(true); setMessage(""); setAnalysis(undefined); setOutputFilename("");
@@ -119,10 +145,10 @@ export default function App() {
         url: url.trim(),
         platform: settings.platformMode,
         sourcePageUrl: settings.platformMode === "web" ? sourcePageUrl.trim() || undefined : undefined,
-        browserSource: settings.browserSource,
-        cookieFilePath: settings.cookieFilePath,
+        ...loginFor(url),
       });
       setAnalysis(result);
+      setSelectedItems(result.items.map((item) => item.index));
       setOutputFilename(result.platform === "web" ? result.title : "");
       const defaultFormat: OutputFormat = result.platform === "instagram" ? "original" : "mp4";
       setFormat(defaultFormat);
@@ -141,13 +167,13 @@ export default function App() {
         patreonVersion: analysis.patreonVersion,
         sourcePageUrl: analysis.platform === "web" ? sourcePageUrl.trim() || undefined : undefined,
         outputFilename: analysis.platform === "web" ? outputFilename.trim() || undefined : undefined,
-        browserSource: settings.browserSource,
-        cookieFilePath: settings.cookieFilePath,
+        ...loginFor(analysis.url),
         outputFormat: format,
         qualityHeight: format === "mp4" ? selectedQuality : undefined,
         outputDirectory: settings.outputDirectory,
         title: analysis.title,
-        itemCount: analysis.items.length,
+        itemCount: analysis.items.at(-1)?.index,
+        selectedItems: allItemsSelected ? undefined : selectedItems,
       });
       setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
       setAnalysis(undefined); setUrl(""); setSourcePageUrl(""); setOutputFilename("");
@@ -167,11 +193,11 @@ export default function App() {
     const selected = await open({
       directory: false,
       multiple: false,
-      defaultPath: settings.cookieFilePath,
+      defaultPath: login.cookieFilePath,
       filters: [{ name: "Netscape cookies.txt", extensions: ["txt"] }],
     });
     if (typeof selected === "string") {
-      await persist({ ...settings, browserSource: "cookiesFile", cookieFilePath: selected });
+      await saveLogin({ browserSource: "cookiesFile", cookieFilePath: selected });
     }
   }
 
@@ -180,7 +206,11 @@ export default function App() {
       await chooseCookieFile();
       return;
     }
-    await persist({ ...settings, browserSource: source });
+    await saveLogin({ ...login, browserSource: source });
+  }
+
+  async function saveLogin(next: LoginSource) {
+    await persist({ ...settings, logins: { ...settings.logins, [settings.platformMode]: next } });
   }
 
   async function changePlatformMode(platformMode: AppSettings["platformMode"]) {
@@ -272,7 +302,23 @@ export default function App() {
               </label>}
               <label className="folder-label">儲存位置<button className="folder-picker" onClick={() => void chooseDirectory()}><FolderOpen size={17} /><span>{settings.outputDirectory || "選擇資料夾"}</span></button></label>
             </div>
-            <button className="primary download-button" disabled={busy || !settings.outputDirectory || (analysis.platform === "web" && !outputFilename.trim())} onClick={() => void enqueue()}><Download size={18} />加入下載佇列</button>
+            {analysis.isCarousel && <fieldset className="item-picker">
+              <legend>選擇要下載的項目</legend>
+              <div className="item-toolbar"><span>已選 {selectedItems.length} / {analysis.items.length}</span>
+                <button type="button" disabled={allItemsSelected} onClick={() => setSelectedItems(analysis.items.map((item) => item.index))}>全選</button>
+                <button type="button" disabled={selectedItems.length === 0} onClick={() => setSelectedItems([])}>全不選</button>
+              </div>
+              <div className="item-grid">{analysis.items.map((item) => {
+                const label = `${item.index} · ${item.mediaType === "image" ? "圖片" : "影片"}`;
+                const checked = selectedItems.includes(item.index);
+                return <label key={item.index} className={`item ${checked ? "checked" : ""}`} title={item.title}>
+                  <ItemThumbnail item={item} />
+                  <input type="checkbox" aria-label={`項目 ${label}`} checked={checked} onChange={() => toggleItem(item.index)} />
+                  <span className="item-label">{label}</span>
+                </label>;
+              })}</div>
+            </fieldset>}
+            <button className="primary download-button" disabled={busy || selectedItems.length === 0 || !settings.outputDirectory || (analysis.platform === "web" && !outputFilename.trim())} onClick={() => void enqueue()}><Download size={18} />加入下載佇列</button>
           </div>
         </section>}
 
@@ -299,12 +345,12 @@ export default function App() {
 
       {showSettings && <div className="overlay" onMouseDown={() => setShowSettings(false)}><aside className="modal" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-title"><div><span>SETTINGS</span><h2>設定</h2></div><button onClick={() => setShowSettings(false)}>×</button></div>
-        <label>登入來源<select aria-label="登入來源" value={settings.browserSource} onChange={(e) => void changeBrowserSource(e.target.value as BrowserSource)}>
-          <option value="none">不使用登入</option><option value="cookiesFile">cookies.txt（建議 Instagram 使用）</option><option value="chrome">Google Chrome</option><option value="edge">Microsoft Edge</option>
-        </select><small>Chrome／Edge 在新版 Windows 上可能因 DPAPI 無法解密；cookies.txt 較穩定。</small></label>
-        {settings.browserSource === "cookiesFile" && <label>Cookie 檔案
-          <button className="folder-picker" onClick={() => void chooseCookieFile()}><ShieldCheck size={17} /><span>{settings.cookieFilePath?.split(/[\\/]/).at(-1) || "選擇 cookies.txt"}</span></button>
-          <small>只保存檔案路徑，不複製或顯示 Cookie 內容。登出 Instagram 後 Cookie 可能失效。</small>
+        <label>{mode.label} 登入來源<select aria-label={`${mode.label} 登入來源`} value={login.browserSource} onChange={(e) => void changeBrowserSource(e.target.value as BrowserSource)}>
+          <option value="none">不使用登入</option><option value="cookiesFile">cookies.txt（建議使用）</option><option value="chrome">Google Chrome</option><option value="edge">Microsoft Edge</option>
+        </select><small>每個平台分開記住登入來源；要設定其他平台，請先在主畫面切換。Chrome／Edge 在新版 Windows 上可能因 DPAPI 無法解密；cookies.txt 較穩定。</small></label>
+        {login.browserSource === "cookiesFile" && <label>Cookie 檔案
+          <button className="folder-picker" onClick={() => void chooseCookieFile()}><ShieldCheck size={17} /><span>{login.cookieFilePath?.split(/[\\/]/).at(-1) || "選擇 cookies.txt"}</span></button>
+          <small>只保存檔案路徑，不複製或顯示 Cookie 內容。登出該網站後 Cookie 可能失效。</small>
         </label>}
         <label>預設儲存位置<button className="folder-picker" onClick={() => void chooseDirectory()}><FolderOpen size={17} /><span>{settings.outputDirectory || "選擇資料夾"}</span></button></label>
         <div className="engine-box"><div><b>yt-dlp（YouTube）</b><span>{engine?.ytDlpVersion || "偵測中…"}</span></div><div><b>gallery-dl（Instagram）</b><span>{engine?.galleryDlVersion || "偵測中…"}</span></div><div><b>FFmpeg</b><span>{engine?.ffmpegVersion || "偵測中…"}</span></div><button disabled={updating} onClick={() => void updateEngine()}>{updating ? <LoaderCircle className="spin" /> : <RefreshCw />}檢查 YouTube 引擎更新</button></div>

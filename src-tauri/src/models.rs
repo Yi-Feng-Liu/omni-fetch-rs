@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Youtube,
@@ -74,6 +75,8 @@ pub struct QualityOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaItem {
+    /// 1-based position in the download engine's own ordering.
+    pub index: usize,
     pub id: String,
     pub title: String,
     pub media_type: String,
@@ -115,7 +118,11 @@ pub struct DownloadRequest {
     pub quality_height: Option<u32>,
     pub output_directory: String,
     pub title: Option<String>,
+    /// Number of items in the whole post, regardless of the selection.
     pub item_count: Option<usize>,
+    /// `MediaItem::index` values to download; `None` downloads everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_items: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,14 +143,22 @@ pub struct DownloadTask {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSource {
+    pub browser_source: BrowserSource,
+    pub cookie_file_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub output_directory: String,
     #[serde(default)]
     pub platform_mode: Platform,
-    pub browser_source: BrowserSource,
-    pub cookie_file_path: Option<String>,
+    /// Login chosen for each platform; a missing platform uses no login.
+    #[serde(default)]
+    pub logins: BTreeMap<Platform, LoginSource>,
     pub notice_accepted: bool,
 }
 

@@ -141,6 +141,7 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
     let mut gallery_metadata: Option<&Value> = None;
     let mut items = Vec::new();
     let mut engine_error = None;
+    let mut index = 0;
 
     for record in records.iter().filter_map(Value::as_array) {
         let kind = record.first().and_then(Value::as_i64).unwrap_or_default();
@@ -152,6 +153,7 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
             }
             2 => gallery_metadata = metadata,
             3 => {
+                index += 1;
                 let Some(media_url) = record.get(1).and_then(Value::as_str) else {
                     continue;
                 };
@@ -164,7 +166,6 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
                     } else {
                         "image"
                     };
-                let index = items.len() + 1;
                 let id = gallery_string(
                     metadata,
                     &["post_shortcode", "shortcode", "post_id", "media_id", "id"],
@@ -178,6 +179,7 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
                     gallery_string(metadata, &["thumbnail", "display_url"])
                 };
                 items.push(MediaItem {
+                    index,
                     id,
                     title,
                     media_type: media_type.into(),
@@ -224,7 +226,7 @@ fn string(value: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn media_item(value: &Value) -> MediaItem {
+fn media_item(index: usize, value: &Value) -> MediaItem {
     let ext = string(value, "ext").unwrap_or_default();
     let media_type = if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
         "image"
@@ -239,6 +241,7 @@ fn media_item(value: &Value) -> MediaItem {
         "image"
     };
     MediaItem {
+        index,
         id: string(value, "id").unwrap_or_else(|| "media".into()),
         title: string(value, "title").unwrap_or_else(|| "未命名媒體".into()),
         media_type: media_type.into(),
@@ -287,11 +290,12 @@ fn from_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnaly
         .map(|values| {
             values
                 .iter()
-                .filter(|v| !v.is_null())
-                .map(media_item)
+                .enumerate()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(position, v)| media_item(position + 1, v))
                 .collect()
         })
-        .unwrap_or_else(|| vec![media_item(json)]);
+        .unwrap_or_else(|| vec![media_item(1, json)]);
     if items.is_empty() {
         return Err("這個網址沒有可下載的媒體。".into());
     }
@@ -362,6 +366,14 @@ mod tests {
     }
 
     #[test]
+    fn keeps_engine_positions_when_an_entry_is_unavailable() {
+        let json = serde_json::json!({"title":"Post","entries":[{"id":"1","ext":"mp4"},null,{"id":"3","ext":"mp4"}]});
+        let result = from_json("https://example.com/x".into(), Platform::Web, &json).unwrap();
+        let indexes: Vec<_> = result.items.iter().map(|item| item.index).collect();
+        assert_eq!(indexes, [1, 3]);
+    }
+
+    #[test]
     fn maps_web_video_outputs() {
         let json: Value =
             serde_json::json!({"id":"5378","title":"5378","duration":354.0,"ext":"mp4"});
@@ -389,6 +401,7 @@ mod tests {
         assert!(result.is_carousel);
         assert_eq!(result.items[0].media_type, "image");
         assert_eq!(result.items[1].media_type, "video");
+        assert_eq!((result.items[0].index, result.items[1].index), (1, 2));
         assert_eq!(result.uploader.as_deref(), Some("creator"));
     }
 

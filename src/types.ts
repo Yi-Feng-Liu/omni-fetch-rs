@@ -21,6 +21,7 @@ export interface QualityOption {
 }
 
 export interface MediaItem {
+  index: number;
   id: string;
   title: string;
   mediaType: "image" | "video" | "audio";
@@ -55,6 +56,7 @@ export interface DownloadRequest {
   outputDirectory: string;
   title?: string;
   itemCount?: number;
+  selectedItems?: number[];
 }
 
 export interface DownloadTask {
@@ -73,11 +75,15 @@ export interface DownloadTask {
   error?: string;
 }
 
+export interface LoginSource {
+  browserSource: BrowserSource;
+  cookieFilePath?: string;
+}
+
 export interface AppSettings {
   outputDirectory: string;
   platformMode: Platform;
-  browserSource: BrowserSource;
-  cookieFilePath?: string;
+  logins: Partial<Record<Platform, LoginSource>>;
   noticeAccepted: boolean;
 }
 

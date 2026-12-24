@@ -3,9 +3,13 @@ import { vi } from "vitest";
 import App from "./App";
 
 const { analyze, enqueue } = vi.hoisted(() => ({ analyze: vi.fn(), enqueue: vi.fn() }));
+const logins = vi.hoisted(() => ({
+  instagram: { browserSource: "cookiesFile", cookieFilePath: "C:\\ig_cookies.txt" },
+  patreon: { browserSource: "cookiesFile", cookieFilePath: "C:\\patreon_cookies.txt" },
+}));
 
 vi.mock("./api", () => ({ api: {
-  settings: vi.fn().mockResolvedValue({ outputDirectory: "C:\\Downloads", platformMode: "instagram", browserSource: "none", cookieFilePath: undefined, noticeAccepted: true }),
+  settings: vi.fn().mockResolvedValue({ outputDirectory: "C:\\Downloads", platformMode: "instagram", logins, noticeAccepted: true }),
   engineInfo: vi.fn().mockResolvedValue({ ytDlpVersion: "2026.08.19", galleryDlVersion: "1.32.12-dev", ffmpegVersion: "ffmpeg 9.0.1", source: "bundled" }),
   analyze,
   enqueue,
@@ -20,7 +24,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 const media = {
   url: "https://youtu.be/demo", platform: "youtube", title: "Demo video", uploader: "Creator",
   thumbnail: undefined, durationSeconds: 20, isCarousel: false,
-  items: [{ id: "demo", title: "Demo video", mediaType: "video" }],
+  items: [{ index: 1, id: "demo", title: "Demo video", mediaType: "video" }],
   qualities: [{ height: 720, label: "720p" }, { height: 1080, label: "1080p" }],
   supportedOutputs: ["mp4", "mp3", "original"],
 };
@@ -28,7 +32,7 @@ const media = {
 const webMedia = {
   url: "https://cdn.example.com/video/master.m3u8", platform: "web", title: "Web video",
   thumbnail: undefined, durationSeconds: 20, isCarousel: false,
-  items: [{ id: "web-video", title: "Web video", mediaType: "video" }],
+  items: [{ index: 1, id: "web-video", title: "Web video", mediaType: "video" }],
   qualities: [], supportedOutputs: ["mp4", "mp3", "original"],
 };
 
@@ -68,6 +72,41 @@ describe("App", () => {
     expect(screen.getByRole("option", { name: /cookies\.txt/ })).toBeInTheDocument();
   });
 
+  it("uses and remembers a separate login for each platform", async () => {
+    analyze.mockRejectedValue("stop");
+    render(<App />);
+    await act(async () => undefined);
+    const analyzeUrl = async (value: string) => {
+      fireEvent.change(screen.getByLabelText("媒體網址"), { target: { value } });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: /分析連結/ })); });
+    };
+    await analyzeUrl("https://www.instagram.com/p/demo/");
+    expect(analyze).toHaveBeenLastCalledWith(expect.objectContaining(logins.instagram));
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "YouTube" })); });
+    await analyzeUrl("https://youtu.be/demo");
+    expect(analyze).toHaveBeenLastCalledWith(expect.objectContaining({ browserSource: "none" }));
+    expect(analyze.mock.lastCall?.[0].cookieFilePath).toBeUndefined();
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    await act(async () => { fireEvent.change(screen.getByLabelText("YouTube 登入來源"), { target: { value: "edge" } }); });
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Instagram" })); });
+    expect(screen.getByLabelText("Instagram 登入來源")).toHaveValue("cookiesFile");
+    expect(screen.getByText("ig_cookies.txt")).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "YouTube" })); });
+    expect(screen.getByLabelText("YouTube 登入來源")).toHaveValue("edge");
+  });
+
+  it("uses the Patreon login for Patreon posts in web mode", async () => {
+    analyze.mockRejectedValue("stop");
+    render(<App />);
+    await act(async () => undefined);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "一般網頁" })); });
+    fireEvent.change(screen.getByLabelText("媒體網址"), { target: { value: "https://www.patreon.com/posts/demo-123" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /分析連結/ })); });
+    expect(analyze).toHaveBeenLastCalledWith(expect.objectContaining({ platform: "web", ...logins.patreon }));
+  });
+
   it("switches between Instagram and YouTube modes", async () => {
     render(<App />);
     await act(async () => undefined);
@@ -75,6 +114,43 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: "YouTube" }));
     });
     expect(screen.getByPlaceholderText(/YouTube 影片/)).toBeInTheDocument();
+  });
+
+  async function analyzeCarousel() {
+    const share = "https://www.instagram.com/share/p/demo/";
+    analyze.mockResolvedValue({
+      ...media, url: share, platform: "instagram", title: "Carousel", isCarousel: true, qualities: [],
+      supportedOutputs: ["original"],
+      items: [1, 2, 3].map((index) => ({ index, id: "post", title: "Carousel", mediaType: index === 2 ? "video" : "image" })),
+    });
+    enqueue.mockResolvedValue({
+      id: "task-ig", request: { outputFormat: "original" }, title: "Carousel", platform: "instagram",
+      status: "queued", percent: 0, outputs: [],
+    });
+    render(<App />);
+    await act(async () => undefined);
+    fireEvent.change(screen.getByLabelText("媒體網址"), { target: { value: share } });
+    fireEvent.click(screen.getByRole("button", { name: /分析連結/ }));
+    await screen.findByText("已選 3 / 3");
+  }
+
+  it("downloads only the checked carousel items", async () => {
+    await analyzeCarousel();
+    fireEvent.click(screen.getByRole("checkbox", { name: "項目 2 · 影片" }));
+    expect(screen.getByText("已選 2 / 3")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /加入下載佇列/ }));
+    await waitFor(() => expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ itemCount: 3, selectedItems: [1, 3] })));
+    await act(async () => undefined);
+  });
+
+  it("sends no selection when every item is checked and blocks an empty one", async () => {
+    await analyzeCarousel();
+    fireEvent.click(screen.getByRole("button", { name: "全不選" }));
+    expect(screen.getByRole("button", { name: /加入下載佇列/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "全選" }));
+    fireEvent.click(screen.getByRole("button", { name: /加入下載佇列/ }));
+    await waitFor(() => expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ selectedItems: undefined })));
+    await act(async () => undefined);
   });
 
   it("shows the optional source page only in web mode", async () => {

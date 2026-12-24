@@ -56,18 +56,9 @@ async fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
 #[tauri::command]
 async fn save_settings(app: AppHandle, mut settings: AppSettings) -> Result<AppSettings, String> {
     crate::validation::validate_output_directory(&settings.output_directory)?;
-    if settings.browser_source == models::BrowserSource::CookiesFile {
-        let path = settings
-            .cookie_file_path
-            .as_deref()
-            .ok_or("請先選擇 cookies.txt 檔案。")?;
-        settings.cookie_file_path = Some(
-            crate::validation::validate_cookie_file(path)?
-                .to_string_lossy()
-                .to_string(),
-        );
-    }
-    crate::settings::save(&settings_path(&app)?, &settings)?;
+    let path = settings_path(&app)?;
+    crate::settings::validate_logins(&crate::settings::load(&path), &mut settings)?;
+    crate::settings::save(&path, &settings)?;
     Ok(settings)
 }
 
