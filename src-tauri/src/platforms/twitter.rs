@@ -44,6 +44,14 @@ impl PlatformAdapter for Twitter {
         if is_cookie_problem(text) {
             return None;
         }
+        // A logged-in session starts with scripts of the X website, which an old engine cannot find.
+        if mentions(text, &["ondemand.s", "client transaction", "abs.twimg.com"]) {
+            return Some("X 網站已改版，目前的下載引擎無法使用 X 登入。請更新 Omni Fetch；公開貼文可先在設定中改為不使用登入。".into());
+        }
+        // X answers the same for sensitive media without a login and for posts that are gone.
+        if mentions(text, &["'unavailable'"]) {
+            return Some("X 沒有提供這則貼文的內容。貼文可能含有敏感內容，請在設定中選擇已登入 X 的登入來源；若已登入，貼文可能已刪除，或目前帳號沒有權限。".into());
+        }
         if mentions(text, &[
             "authrequired", "authenticationerror", "authorizationerror", "authenticated cookies",
             "401 unauthorized", "403 forbidden", "login", "log in", "protected", "nsfw", "age-restricted",

@@ -10,9 +10,9 @@
     "license": "Unlicense with bundled third-party licenses"
   },
   "galleryDl": {
-    "version": "1.32.12-dev:2026.09.10",
-    "assetUrl": "https://github.com/gdl-org/builds/releases/download/2026.09.10/gallery-dl_windows.exe",
-    "sha256": "1c4a7f897f6cb0d75639a5905d2a0a1f1ee2fc6d881c2af97f289d7bba367ac2",
+    "version": "1.33.0-dev:2027.01.01",
+    "assetUrl": "https://github.com/gdl-org/builds/releases/download/2027.01.01/gallery-dl_windows.exe",
+    "sha256": "fa17454bc3b767327dfffec9560eea0428634caf2ced5f5f93652c39c97d4792",
     "license": "GPL-2.0-only"
   },
   "quickJs": {
