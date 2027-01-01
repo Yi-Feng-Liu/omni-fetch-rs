@@ -181,10 +181,21 @@ export default function App() {
         itemCount: analysis.items.at(-1)?.index,
         selectedItems: allItemsSelected ? undefined : selectedItems,
       });
-      setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
+      // An event may already have delivered a newer state of this task.
+      setTasks((current) => current.some((item) => item.id === task.id) ? current : [task, ...current]);
       setAnalysis(undefined); setUrl(""); setSourcePageUrl(""); setOutputFilename("");
     } catch (error) { setMessage(errorText(error)); }
     finally { setBusy(false); }
+  }
+
+  async function run(action: Promise<unknown>) {
+    try { await action; }
+    catch (error) { setMessage(errorText(error)); }
+  }
+
+  async function clearFinished() {
+    const removed = await api.clearFinished();
+    setTasks((current) => current.filter((task) => !removed.includes(task.id)));
   }
 
   async function chooseDirectory() {
@@ -329,7 +340,7 @@ export default function App() {
         </section>}
 
         <section className="queue-section">
-          <div className="section-heading"><div><span>DOWNLOAD QUEUE</span><h2>下載佇列</h2></div>{tasks.length > 0 && <small>{tasks.filter(taskIsActive).length} 個進行中</small>}</div>
+          <div className="section-heading"><div><span>DOWNLOAD QUEUE</span><h2>下載佇列</h2></div>{tasks.length > 0 && <div className="queue-summary"><small>{tasks.filter(taskIsActive).length} 個進行中</small>{tasks.some((task) => !taskIsActive(task)) && <button onClick={() => void run(clearFinished())}>清除已結束</button>}</div>}</div>
           {tasks.length === 0 ? <div className="empty card"><div><Music2 /></div><h3>還沒有下載項目</h3><p>在上方貼上連結，分析後即可開始。</p></div> :
             <div className="task-list">{tasks.map((task) => <article className="task card" key={task.id}>
               <div className={`task-icon ${task.status}`}>{task.status === "completed" ? <CheckCircle2 /> : task.request.outputFormat === "mp3" ? <Music2 /> : <Video />}</div>
@@ -338,12 +349,13 @@ export default function App() {
                 <div className="task-meta">{task.request.outputFormat.toUpperCase()}{task.request.patreonVersion === "preview" && " · 預覽"} · {bytes(task.downloadedBytes)}{task.totalBytes ? ` / ${bytes(task.totalBytes)}` : ""}{task.speed ? ` · ${task.speed}` : ""}{task.eta ? ` · 剩餘 ${task.eta}` : ""}{taskIsActive(task) && !taskHasMeasuredProgress(task) ? " · 等待下載資料…" : ""}</div>
                 {task.error && <div className="task-error">{task.error}</div>}
                 {taskIsActive(task) && <div className={`progress ${taskHasMeasuredProgress(task) ? "" : "indeterminate"}`}><i style={{ width: `${Math.max(2, task.percent)}%` }} /></div>}
-                {task.outputs.length > 0 && <div className="outputs">{task.outputs.map((item) => <button key={item} onClick={() => void api.openFolder(item)}><ExternalLink size={13} />{item.split(/[\\/]/).at(-1)}</button>)}</div>}
+                {task.existingOutputs > 0 && <div className="task-note">{task.existingOutputs === task.outputs.length ? "檔案已存在，未重新下載" : `${task.existingOutputs} 個檔案已存在，未重新下載`}</div>}
+                {task.outputs.length > 0 && <div className="outputs">{task.outputs.map((item) => <button key={item} onClick={() => void run(api.openFolder(item))}><ExternalLink size={13} />{item.split(/[\\/]/).at(-1)}</button>)}</div>}
               </div>
               <div className="task-actions">
-                {taskIsActive(task) && <button title="取消" onClick={() => void api.cancel(task.id)}><Square size={16} /></button>}
-                {(task.status === "failed" || task.status === "cancelled") && <button title="重試" onClick={() => void api.retry(task.id)}><RotateCcw size={16} /></button>}
-                {task.status === "completed" && <button title="開啟資料夾" onClick={() => void api.openFolder(task.request.outputDirectory)}><FolderOpen size={16} /></button>}
+                {taskIsActive(task) && <button title="取消" onClick={() => void run(api.cancel(task.id))}><Square size={16} /></button>}
+                {(task.status === "failed" || task.status === "cancelled") && <button title="重試" onClick={() => void run(api.retry(task.id))}><RotateCcw size={16} /></button>}
+                {task.status === "completed" && <button title="開啟資料夾" onClick={() => void run(api.openFolder(task.request.outputDirectory))}><FolderOpen size={16} /></button>}
               </div>
             </article>)}</div>}
         </section>

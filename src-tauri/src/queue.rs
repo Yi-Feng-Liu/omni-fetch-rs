@@ -5,7 +5,7 @@ use crate::{
         ProgressEvent, TaskStatus,
     },
     patreon,
-    progress::{parse_item, parse_output, parse_progress, ParsedProgress},
+    progress::{parse_line, EngineLine, ParsedProgress},
     tools,
     validation::{
         patreon_post_id, platform_for_url, resolve_web_media_url, safe_title, validate_cookie_file,
@@ -15,7 +15,7 @@ use crate::{
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
 use tauri::{AppHandle, Emitter};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::{Child, Command},
     sync::{mpsc, RwLock},
 };
@@ -23,12 +23,16 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
+/// A task with the token that stops its current run.
+pub struct Entry {
+    pub task: DownloadTask,
+    token: CancellationToken,
+}
+
 #[derive(Clone)]
 pub struct AppState {
-    pub tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
-    requests: Arc<RwLock<HashMap<String, DownloadRequest>>>,
-    cancellations: Arc<RwLock<HashMap<String, CancellationToken>>>,
-    sender: mpsc::Sender<Job>,
+    pub tasks: Arc<RwLock<HashMap<String, Entry>>>,
+    sender: mpsc::UnboundedSender<Job>,
 }
 
 pub(crate) struct Job {
@@ -36,18 +40,18 @@ pub(crate) struct Job {
     request: DownloadRequest,
     token: CancellationToken,
 }
-enum ProcessLine {
-    Stdout(String),
-    Stderr(String),
+
+enum Outcome {
+    Completed,
+    Cancelled,
+    Failed(String),
 }
 
-pub fn create() -> (AppState, mpsc::Receiver<Job>) {
-    let (sender, receiver) = mpsc::channel(256);
+pub fn create() -> (AppState, mpsc::UnboundedReceiver<Job>) {
+    let (sender, receiver) = mpsc::unbounded_channel();
     (
         AppState {
             tasks: Arc::new(RwLock::new(HashMap::new())),
-            requests: Arc::new(RwLock::new(HashMap::new())),
-            cancellations: Arc::new(RwLock::new(HashMap::new())),
             sender,
         },
         receiver,
@@ -71,6 +75,7 @@ fn new_task(id: String, request: DownloadRequest, platform: Platform) -> Downloa
         eta: None,
         current_item: None,
         outputs: Vec::new(),
+        existing_outputs: 0,
         error: None,
     }
 }
@@ -156,52 +161,78 @@ pub async fn enqueue(
         }
     }
     request.selected_items = normalize_selection(request.selected_items, request.item_count)?;
-    let id = Uuid::new_v4().to_string();
+    let mut tasks = state.tasks.write().await;
+    let active = tasks
+        .values()
+        .find(|entry| entry.task.status.is_active() && entry.task.request == request);
+    if let Some(entry) = active {
+        return Ok(entry.task.clone());
+    }
+    let task = new_task(Uuid::new_v4().to_string(), request, platform);
+    submit(state, &mut tasks, task)
+}
+
+/// Queues `task`, replacing an earlier run with the same ID.
+fn submit(
+    state: &AppState,
+    tasks: &mut HashMap<String, Entry>,
+    task: DownloadTask,
+) -> Result<DownloadTask, String> {
     let token = CancellationToken::new();
-    let task = new_task(id.clone(), request.clone(), platform);
-    state.tasks.write().await.insert(id.clone(), task.clone());
-    state
-        .requests
-        .write()
-        .await
-        .insert(id.clone(), request.clone());
-    state
-        .cancellations
-        .write()
-        .await
-        .insert(id.clone(), token.clone());
     state
         .sender
-        .send(Job { id, request, token })
-        .await
+        .send(Job {
+            id: task.id.clone(),
+            request: task.request.clone(),
+            token: token.clone(),
+        })
         .map_err(|_| "下載佇列目前無法使用。")?;
+    tasks.insert(task.id.clone(), Entry { task: task.clone(), token });
     Ok(task)
 }
 
-pub async fn cancel(state: &AppState, id: &str) -> Result<(), String> {
-    let token = state
-        .cancellations
-        .read()
-        .await
-        .get(id)
-        .cloned()
-        .ok_or("找不到指定的下載任務。")?;
-    token.cancel();
-    Ok(())
+/// Waiting tasks end at once; a running one ends when its process has stopped.
+pub async fn cancel(state: &AppState, id: &str) -> Result<DownloadTask, String> {
+    let mut tasks = state.tasks.write().await;
+    let entry = tasks.get_mut(id).ok_or("找不到指定的下載任務。")?;
+    if entry.task.status.is_active() {
+        entry.token.cancel();
+        if entry.task.status == TaskStatus::Queued {
+            entry.task.status = TaskStatus::Cancelled;
+        }
+    }
+    Ok(entry.task.clone())
 }
 
+/// Runs a failed or cancelled task again under the same ID.
 pub async fn retry(state: &AppState, id: &str) -> Result<DownloadTask, String> {
-    let task = state
-        .tasks
-        .read()
-        .await
-        .get(id)
-        .cloned()
-        .ok_or("找不到指定的下載任務。")?;
-    if !matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+    let mut tasks = state.tasks.write().await;
+    let task = &tasks.get(id).ok_or("找不到指定的下載任務。")?.task;
+    if task.status.is_active() {
+        return Ok(task.clone());
+    }
+    if task.status == TaskStatus::Completed {
         return Err("只有失敗或已取消的任務可以重試。".into());
     }
-    enqueue(state, task.request).await
+    let task = new_task(task.id.clone(), task.request.clone(), task.platform);
+    submit(state, &mut tasks, task)
+}
+
+/// Forgets every ended task and returns the removed IDs. Files are kept.
+pub async fn clear_finished(state: &AppState) -> Vec<String> {
+    let mut removed = Vec::new();
+    state.tasks.write().await.retain(|id, entry| {
+        let active = entry.task.status.is_active();
+        if !active {
+            removed.push(id.clone());
+        }
+        active
+    });
+    removed
+}
+
+pub fn notify(app: &AppHandle, task: &DownloadTask) {
+    let _ = app.emit("download://state-changed", task);
 }
 
 async fn publish(
@@ -212,28 +243,54 @@ async fn publish(
 ) {
     let snapshot = {
         let mut tasks = state.tasks.write().await;
-        let Some(task) = tasks.get_mut(id) else {
+        let Some(entry) = tasks.get_mut(id) else {
             return;
         };
-        mutate(task);
-        task.clone()
+        mutate(&mut entry.task);
+        entry.task.clone()
     };
-    let _ = app.emit("download://state-changed", snapshot);
+    notify(app, &snapshot);
 }
 
-pub fn start_worker(app: AppHandle, state: AppState, mut receiver: mpsc::Receiver<Job>) {
+/// Claims a job. Cancelled jobs are skipped: `cancel` has already updated the task, which
+/// may even be waiting again under the same ID.
+async fn begin(state: &AppState, job: &Job) -> Option<DownloadTask> {
+    let mut tasks = state.tasks.write().await;
+    if job.token.is_cancelled() {
+        return None;
+    }
+    let task = &mut tasks.get_mut(&job.id)?.task;
+    task.status = TaskStatus::Analyzing;
+    Some(task.clone())
+}
+
+pub fn start_worker(app: AppHandle, state: AppState, mut receiver: mpsc::UnboundedReceiver<Job>) {
     tauri::async_runtime::spawn(async move {
         while let Some(job) = receiver.recv().await {
-            if job.token.is_cancelled() {
-                publish(&app, &state, &job.id, |task| {
-                    task.status = TaskStatus::Cancelled
-                })
-                .await;
+            let Some(task) = begin(&state, &job).await else {
                 continue;
-            }
-            run_job(&app, &state, job).await;
+            };
+            notify(&app, &task);
+            let outcome = run_job(&app, &state, &job).await;
+            publish(&app, &state, &job.id, |task| finish(task, outcome)).await;
         }
     });
+}
+
+fn finish(task: &mut DownloadTask, outcome: Outcome) {
+    task.speed = None;
+    task.eta = None;
+    match outcome {
+        Outcome::Completed => {
+            task.status = TaskStatus::Completed;
+            task.percent = 100.0;
+        }
+        Outcome::Cancelled => task.status = TaskStatus::Cancelled,
+        Outcome::Failed(error) => {
+            task.status = TaskStatus::Failed;
+            task.error = Some(error);
+        }
+    }
 }
 
 fn ytdlp_download_args(
@@ -241,23 +298,28 @@ fn ytdlp_download_args(
     preview_manifest: Option<&Url>,
 ) -> Result<Vec<String>, String> {
     let output_dir = validate_output_directory(&request.output_directory)?;
-    let template: PathBuf = if request.platform == Platform::Web {
-        request
-            .output_filename
-            .as_deref()
-            .map(validate_output_filename)
-            .transpose()?
-            .map(|filename| output_dir.join(format!("{filename}.%(ext)s")))
-            .unwrap_or_else(|| output_dir.join("%(title).120B [%(id)s].%(ext)s"))
+    let custom_name = request
+        .output_filename
+        .as_deref()
+        .filter(|_| request.platform == Platform::Web)
+        .map(validate_output_filename)
+        .transpose()?;
+    let template: PathBuf = if let Some(filename) = custom_name {
+        output_dir.join(format!("{}.%(ext)s", filename.replace('%', "%%")))
     } else if preview_manifest.is_some() {
         let post = validate_media_url(&request.url, Platform::Patreon)?;
         let id = patreon_post_id(&post).ok_or("Patreon 網址缺少有效的貼文識別碼。")?;
         let title = safe_title(request.title.as_deref().unwrap_or("Patreon 貼文")).replace('%', "%%");
         output_dir.join(format!("{title} [{id}]-preview.%(ext)s"))
+    } else if request.output_format == OutputFormat::Mp4 {
+        // The height keeps another quality of the same video from counting as downloaded.
+        output_dir.join("%(title).120B [%(id)s]%(height& {}p|)s.%(ext)s")
     } else {
         output_dir.join("%(title).120B [%(id)s].%(ext)s")
     };
     let mut args = vec![
+        // `--print` implies `--quiet`, which would hide the conversion and "already downloaded" lines.
+        "--no-quiet".into(), "--encoding".into(), "utf-8".into(),
         "--newline".into(), "--progress".into(), "--progress-delta".into(), "0.5".into(), "--continue".into(), "--windows-filenames".into(), "--trim-filenames".into(), "180".into(),
         "--progress-template".into(), "download:OF_PROGRESS|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes_estimate)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
         "--print".into(), "before_dl:OF_ITEM|%(playlist_index)s/%(playlist_count)s".into(),
@@ -321,8 +383,15 @@ fn gallery_download_args(request: &DownloadRequest) -> Result<Vec<String>, Strin
         "--windows-filenames".into(),
         "--directory".into(),
         output_dir.to_string_lossy().to_string(),
+        // Redirected output otherwise uses the system code page.
+        "--option".into(),
+        "output.stdout=utf-8".into(),
+        "--option".into(),
+        "output.stderr=utf-8".into(),
         "--Print".into(),
         "after:OF_FILE|{_path}".into(),
+        "--Print".into(),
+        "skip:OF_SKIP|{_path}".into(),
     ];
     if let Some(range) = selection_range(request) {
         args.extend(["--range".into(), range]);
@@ -361,148 +430,130 @@ async fn prepare_download(
     Ok((command, args))
 }
 
-async fn run_job(app: &AppHandle, state: &AppState, job: Job) {
-    let platform = job.request.platform;
-    publish(app, state, &job.id, |task| {
-        task.status = TaskStatus::Analyzing
-    })
-    .await;
-    let command_and_args = tokio::select! {
-        biased;
-        _ = job.token.cancelled() => {
-            publish(app, state, &job.id, |task| task.status = TaskStatus::Cancelled).await;
-            state.cancellations.write().await.remove(&job.id);
-            return;
+/// Forwards lines with whether they came from stderr. Bytes that are not UTF-8 are replaced:
+/// giving up on them would close the pipe and stop the engine.
+fn forward_lines(
+    stream: impl AsyncRead + Unpin + Send + 'static,
+    is_error: bool,
+    sender: mpsc::Sender<(bool, String)>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut reader = BufReader::new(stream);
+        let mut buffer = Vec::new();
+        while reader.read_until(b'\n', &mut buffer).await.is_ok_and(|count| count > 0) {
+            let line = String::from_utf8_lossy(&buffer).trim_end().to_string();
+            buffer.clear();
+            if sender.send((is_error, line)).await.is_err() {
+                break;
+            }
         }
+    });
+}
+
+async fn run_job(app: &AppHandle, state: &AppState, job: &Job) -> Outcome {
+    let platform = job.request.platform;
+    let prepared = tokio::select! {
+        biased;
+        _ = job.token.cancelled() => return Outcome::Cancelled,
         prepared = async {
             let url = validate_media_url(&job.request.url, platform)?;
             prepare_download(app, &job.request, &url).await
         } => prepared,
     };
-    let (mut command, args) = match command_and_args {
+    let (mut command, args) = match prepared {
         Ok(value) => value,
-        Err(error) => {
-            publish(app, state, &job.id, |task| {
-                task.status = TaskStatus::Failed;
-                task.error = Some(error);
-            })
-            .await;
-            state.cancellations.write().await.remove(&job.id);
-            return;
-        }
+        Err(error) => return Outcome::Failed(error),
     };
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            publish(app, state, &job.id, |task| {
-                task.status = TaskStatus::Failed;
-                task.error = Some("無法啟動下載引擎，請執行工具準備腳本或重新安裝。".into());
-            })
-            .await;
-            return;
-        }
+    let Ok(mut child) = command.spawn() else {
+        return Outcome::Failed("無法啟動下載引擎，請執行工具準備腳本或重新安裝。".into());
     };
     let pid = child.id();
-    let (line_tx, mut line_rx) = mpsc::channel(128);
+    let (sender, mut lines) = mpsc::channel(128);
     if let Some(stdout) = child.stdout.take() {
-        let tx = line_tx.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(ProcessLine::Stdout(line)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        forward_lines(stdout, false, sender.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        let tx = line_tx.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(ProcessLine::Stderr(line)).await.is_err() {
-                    break;
-                }
-            }
-        });
+        forward_lines(stderr, true, sender.clone());
     }
-    drop(line_tx);
+    drop(sender);
     publish(app, state, &job.id, |task| {
         task.status = TaskStatus::Downloading
     })
     .await;
     let mut stderr_log = String::new();
-    let mut cancelled = false;
+    let mut existing = Vec::new();
     loop {
-        tokio::select! {
-            _ = job.token.cancelled() => { cancelled = true; terminate_tree(&mut child, pid).await; break; }
-            line = line_rx.recv() => match line {
-                Some(ProcessLine::Stdout(line)) => {
-                    if let Some(progress) = parse_progress(&line) {
-                        report_progress(app, state, &job.id, progress).await;
-                    } else if let Some(path) = parse_output(&line) {
-                        let expected = job.request.selected_items.as_ref().map(Vec::len)
-                            .or(job.request.item_count).unwrap_or(1).max(1);
-                        publish(app, state, &job.id, |task| {
-                            if !task.outputs.contains(&path) { task.outputs.push(path); }
-                            if platform.uses_gallery() {
-                                task.percent = (task.outputs.len() as f64 / expected as f64 * 100.0).min(99.0);
-                            }
-                        }).await;
-                    } else if let Some(item) = parse_item(&line) {
-                        publish(app, state, &job.id, |task| task.current_item = Some(item)).await;
-                    }
-                }
-                Some(ProcessLine::Stderr(line)) => {
-                    if let Some(progress) = parse_progress(&line) {
-                        report_progress(app, state, &job.id, progress).await;
-                    } else {
-                        if line.contains("[ExtractAudio]") || line.contains("[Merger]") || line.contains("[VideoConvertor]") {
-                            publish(app, state, &job.id, |task| task.status = TaskStatus::Converting).await;
-                        }
-                        if stderr_log.len() < 65_536 { stderr_log.push_str(&line); stderr_log.push('\n'); }
-                    }
-                }
+        let (is_error, line) = tokio::select! {
+            _ = job.token.cancelled() => {
+                terminate_tree(&mut child, pid).await;
+                break;
+            }
+            line = lines.recv() => match line {
+                Some(line) => line,
                 None => break,
+            },
+        };
+        match parse_line(&line) {
+            Some(EngineLine::Progress(progress)) => {
+                report_progress(app, state, &job.id, progress).await;
+            }
+            Some(EngineLine::AlreadyDownloaded(path)) => existing.push(path),
+            Some(EngineLine::Output { path, skipped }) => {
+                let existed = skipped || existing.contains(&path);
+                publish(app, state, &job.id, |task| add_output(task, path, existed)).await;
+            }
+            Some(EngineLine::Item(item)) => {
+                publish(app, state, &job.id, |task| task.current_item = Some(item)).await;
+            }
+            Some(EngineLine::Converting) => {
+                publish(app, state, &job.id, |task| {
+                    task.status = TaskStatus::Converting
+                })
+                .await;
+            }
+            None => {
+                if is_error && stderr_log.len() < 65_536 {
+                    stderr_log.push_str(&line);
+                    stderr_log.push('\n');
+                }
             }
         }
     }
     let status = child.wait().await.ok();
-    if cancelled || job.token.is_cancelled() {
-        publish(app, state, &job.id, |task| {
-            task.status = TaskStatus::Cancelled;
-            task.speed = None;
-            task.eta = None;
-        })
-        .await;
-    } else if status.is_some_and(|s| s.success()) {
-        publish(app, state, &job.id, |task| {
-            task.status = TaskStatus::Completed;
-            task.percent = 100.0;
-            task.speed = None;
-            task.eta = None;
-        })
-        .await;
+    if job.token.is_cancelled() {
+        Outcome::Cancelled
+    } else if status.is_some_and(|status| status.success()) {
+        Outcome::Completed
     } else {
-        let error = friendly_error_for_request(
+        Outcome::Failed(friendly_error_for_request(
             &stderr_log,
             platform,
             job.request.source_page_url.is_some(),
-        );
-        publish(app, state, &job.id, |task| {
-            task.status = TaskStatus::Failed;
-            task.error = Some(error);
-            task.speed = None;
-            task.eta = None;
-        })
-        .await;
+        ))
     }
-    state.cancellations.write().await.remove(&job.id);
+}
+
+fn add_output(task: &mut DownloadTask, path: String, existed: bool) {
+    if !task.outputs.contains(&path) {
+        task.outputs.push(path);
+        task.existing_outputs += usize::from(existed);
+    }
+    if task.platform.uses_gallery() {
+        let request = &task.request;
+        let expected = request
+            .selected_items
+            .as_ref()
+            .map(Vec::len)
+            .or(request.item_count)
+            .unwrap_or(1)
+            .max(1);
+        task.percent = (task.outputs.len() as f64 / expected as f64 * 100.0).min(99.0);
+    }
 }
 
 async fn report_progress(
@@ -521,6 +572,8 @@ async fn report_progress(
         current_item: None,
     };
     publish(app, state, task_id, |task| {
+        // Another item of the same post may start after a conversion.
+        task.status = TaskStatus::Downloading;
         task.percent = progress.percent;
         task.downloaded_bytes = progress.downloaded_bytes;
         task.total_bytes = progress.total_bytes;
@@ -571,6 +624,10 @@ mod tests {
         assert!(args.contains(&"--progress-delta".to_string()));
         assert!(args.contains(&"bv*[height<=1080]+ba/b[height<=1080]".to_string()));
         assert_eq!(args.last().unwrap(), "https://youtu.be/test");
+        let template = |args: &[String]| args[args.iter().position(|arg| arg == "--output").unwrap() + 1].clone();
+        assert!(template(&args).ends_with("[%(id)s]%(height& {}p|)s.%(ext)s"));
+        let args = ytdlp_download_args(&request(OutputFormat::Original), None).unwrap();
+        assert!(template(&args).ends_with("[%(id)s].%(ext)s"));
     }
     #[test]
     fn builds_mp3_arguments() {
@@ -616,6 +673,71 @@ mod tests {
         }
     }
 
+    async fn status(state: &AppState, id: &str) -> TaskStatus {
+        state.tasks.read().await[id].task.status
+    }
+
+    #[tokio::test]
+    async fn the_same_active_request_is_queued_once() {
+        let (state, mut receiver) = create();
+        let first = enqueue(&state, request(OutputFormat::Mp4)).await.unwrap();
+        let repeated = enqueue(&state, request(OutputFormat::Mp4)).await.unwrap();
+        assert_eq!(repeated.id, first.id);
+        let mut other = request(OutputFormat::Mp4);
+        other.quality_height = Some(720);
+        assert_ne!(enqueue(&state, other).await.unwrap().id, first.id);
+        assert_eq!(receiver.recv().await.unwrap().id, first.id);
+        assert_ne!(receiver.recv().await.unwrap().id, first.id);
+        assert!(receiver.try_recv().is_err());
+        state.tasks.write().await.get_mut(&first.id).unwrap().task.status = TaskStatus::Completed;
+        assert_ne!(enqueue(&state, request(OutputFormat::Mp4)).await.unwrap().id, first.id);
+    }
+
+    #[tokio::test]
+    async fn cancelling_and_retrying_a_waiting_task_can_be_repeated() {
+        let (state, mut receiver) = create();
+        let id = enqueue(&state, request(OutputFormat::Mp4)).await.unwrap().id;
+        for _ in 0..2 {
+            assert_eq!(cancel(&state, &id).await.unwrap().status, TaskStatus::Cancelled);
+        }
+        for _ in 0..2 {
+            let task = retry(&state, &id).await.unwrap();
+            assert_eq!((task.id.as_str(), task.status), (id.as_str(), TaskStatus::Queued));
+        }
+        // The first run was cancelled and must not touch the task that waits again.
+        let (stale, job) = (receiver.recv().await.unwrap(), receiver.recv().await.unwrap());
+        assert!(begin(&state, &stale).await.is_none());
+        assert_eq!(status(&state, &id).await, TaskStatus::Queued);
+        assert!(begin(&state, &job).await.is_some());
+        assert!(receiver.try_recv().is_err());
+        // A running task only ends once its process has stopped.
+        assert_eq!(cancel(&state, &id).await.unwrap().status, TaskStatus::Analyzing);
+        assert!(job.token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn clearing_keeps_active_tasks() {
+        let (state, _receiver) = create();
+        let waiting = enqueue(&state, request(OutputFormat::Mp4)).await.unwrap().id;
+        let ended = enqueue(&state, request(OutputFormat::Mp3)).await.unwrap().id;
+        state.tasks.write().await.get_mut(&ended).unwrap().task.status = TaskStatus::Completed;
+        assert!(retry(&state, &ended).await.is_err());
+        assert_eq!(clear_finished(&state).await, [ended]);
+        assert!(clear_finished(&state).await.is_empty());
+        assert_eq!(status(&state, &waiting).await, TaskStatus::Queued);
+    }
+
+    #[test]
+    fn counts_outputs_that_already_existed_once() {
+        let mut value = request(OutputFormat::Original);
+        value.item_count = Some(4);
+        let mut task = new_task("id".into(), value, Platform::Instagram);
+        for (path, existed) in [("a", true), ("a", true), ("b", false)] {
+            add_output(&mut task, path.into(), existed);
+        }
+        assert_eq!((task.outputs.len(), task.existing_outputs, task.percent), (2, 1, 50.0));
+    }
+
     #[tokio::test]
     async fn a_retry_keeps_the_selected_items() {
         let (state, mut receiver) = create();
@@ -626,7 +748,7 @@ mod tests {
         value.selected_items = Some(vec![5, 2]);
         let task = enqueue(&state, value).await.unwrap();
         receiver.recv().await.unwrap();
-        state.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::Failed;
+        state.tasks.write().await.get_mut(&task.id).unwrap().task.status = TaskStatus::Failed;
         let retried = retry(&state, &task.id).await.unwrap();
         assert_eq!(retried.request.selected_items, Some(vec![2, 5]));
     }
@@ -663,7 +785,7 @@ mod tests {
                 .args(gallery_download_args(&value).unwrap())
                 .output().await.unwrap();
             assert!(result.status.success(), "gallery-dl exited with {}", result.status);
-            let reported = String::from_utf8_lossy(&result.stdout).lines().filter_map(parse_output).count();
+            let reported = String::from_utf8_lossy(&result.stdout).lines().filter(|line| line.starts_with("OF_FILE|")).count();
             assert_eq!(reported, count);
             let files: Vec<_> = std::fs::read_dir(output.path()).unwrap().map(|file| file.unwrap().path()).collect();
             assert_eq!(files.len(), count);
@@ -737,7 +859,7 @@ mod tests {
         assert_eq!(task.platform, Platform::Patreon);
         let original = receiver.recv().await.unwrap();
         assert_eq!(original.request.url, value.url);
-        state.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::Failed;
+        state.tasks.write().await.get_mut(&task.id).unwrap().task.status = TaskStatus::Failed;
         let retried = retry(&state, &task.id).await.unwrap();
         assert_eq!(retried.request.url, value.url);
         assert_eq!(retried.request.patreon_version, Some(PatreonVersion::Preview));

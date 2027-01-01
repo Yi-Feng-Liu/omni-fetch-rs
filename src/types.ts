@@ -72,6 +72,7 @@ export interface DownloadTask {
   eta?: string;
   currentItem?: string;
   outputs: string[];
+  existingOutputs: number;
   error?: string;
 }
 

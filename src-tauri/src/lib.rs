@@ -39,13 +39,20 @@ async fn enqueue_download(
 }
 
 #[tauri::command]
-async fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    queue::cancel(&state, &task_id).await
+async fn cancel_task(app: AppHandle, state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    queue::notify(&app, &queue::cancel(&state, &task_id).await?);
+    Ok(())
 }
 
 #[tauri::command]
-async fn retry_task(state: State<'_, AppState>, task_id: String) -> Result<DownloadTask, String> {
-    queue::retry(&state, &task_id).await
+async fn retry_task(app: AppHandle, state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    queue::notify(&app, &queue::retry(&state, &task_id).await?);
+    Ok(())
+}
+
+#[tauri::command]
+async fn clear_finished_tasks(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(queue::clear_finished(&state).await)
 }
 
 #[tauri::command]
@@ -77,9 +84,9 @@ async fn install_engine_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<EngineInfo, String> {
-    let active = state.tasks.read().await.values().any(|task| {
+    let active = state.tasks.read().await.values().any(|entry| {
         matches!(
-            task.status,
+            entry.task.status,
             TaskStatus::Analyzing | TaskStatus::Downloading | TaskStatus::Converting
         )
     });
@@ -117,7 +124,7 @@ async fn open_output_folder(
         .read()
         .await
         .values()
-        .map(|task| PathBuf::from(&task.request.output_directory))
+        .map(|entry| PathBuf::from(&entry.task.request.output_directory))
         .collect();
     let allowed = task_dirs
         .iter()
@@ -148,6 +155,7 @@ pub fn run() {
             enqueue_download,
             cancel_task,
             retry_task,
+            clear_finished_tasks,
             get_settings,
             save_settings,
             get_engine_info,

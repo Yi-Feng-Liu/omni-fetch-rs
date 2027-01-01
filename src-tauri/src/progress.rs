@@ -41,20 +41,46 @@ pub fn parse_progress(line: &str) -> Option<ParsedProgress> {
     })
 }
 
-pub fn parse_output(line: &str) -> Option<String> {
-    line.trim()
-        .strip_prefix("OF_FILE|")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+#[derive(Debug, PartialEq)]
+pub enum EngineLine {
+    Progress(ParsedProgress),
+    /// yt-dlp found this file, which may be the result or only one of its streams.
+    AlreadyDownloaded(String),
+    Output { path: String, skipped: bool },
+    Item(String),
+    Converting,
 }
 
-pub fn parse_item(line: &str) -> Option<String> {
-    line.trim()
-        .strip_prefix("OF_ITEM|")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+pub fn parse_line(line: &str) -> Option<EngineLine> {
+    let line = line.trim();
+    let after = |prefix| {
+        line.strip_prefix(prefix)
+            .map(str::trim)
+            .filter(|rest| !rest.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(progress) = parse_progress(line) {
+        return Some(EngineLine::Progress(progress));
+    }
+    if let Some(path) = after("OF_FILE|") {
+        return Some(EngineLine::Output { path, skipped: false });
+    }
+    if let Some(path) = after("OF_SKIP|") {
+        return Some(EngineLine::Output { path, skipped: true });
+    }
+    if let Some(item) = after("OF_ITEM|") {
+        return Some(EngineLine::Item(item));
+    }
+    if let Some(path) = line
+        .strip_prefix("[download] ")
+        .and_then(|rest| rest.strip_suffix(" has already been downloaded"))
+    {
+        return Some(EngineLine::AlreadyDownloaded(path.to_string()));
+    }
+    ["[ExtractAudio]", "[Merger]", "[VideoConvertor]", "[VideoRemuxer]", "[FixupM3u8]"]
+        .iter()
+        .any(|step| line.starts_with(step))
+        .then_some(EngineLine::Converting)
 }
 
 #[cfg(test)]
@@ -72,10 +98,16 @@ mod tests {
         assert!(parse_progress("[download] 10%").is_none());
     }
     #[test]
-    fn parses_file() {
+    fn parses_files_and_conversion_steps() {
+        let output = |path: &str, skipped| Some(EngineLine::Output { path: path.into(), skipped });
+        assert_eq!(parse_line("OF_FILE|C:\\a.mp4"), output("C:\\a.mp4", false));
+        assert_eq!(parse_line("OF_SKIP|C:\\a.jpg"), output("C:\\a.jpg", true));
         assert_eq!(
-            parse_output("OF_FILE|C:\\a.mp4").as_deref(),
-            Some("C:\\a.mp4")
+            parse_line("[download] C:\\影片 [1] 720p.mp4 has already been downloaded"),
+            Some(EngineLine::AlreadyDownloaded("C:\\影片 [1] 720p.mp4".into()))
         );
+        assert_eq!(parse_line("[Merger] Merging formats into \"a.mp4\""), Some(EngineLine::Converting));
+        assert_eq!(parse_line("[download] Destination: a.mp4"), None);
+        assert_eq!(parse_line("OF_FILE|"), None);
     }
 }

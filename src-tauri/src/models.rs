@@ -61,6 +61,12 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+impl TaskStatus {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzeRequest {
@@ -109,7 +115,7 @@ pub struct MediaAnalysis {
     pub supported_outputs: Vec<OutputFormat>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRequest {
     pub url: String,
@@ -148,6 +154,8 @@ pub struct DownloadTask {
     pub eta: Option<String>,
     pub current_item: Option<String>,
     pub outputs: Vec<String>,
+    /// How many of `outputs` were already on disk and were not downloaded again.
+    pub existing_outputs: usize,
     pub error: Option<String>,
 }
 

@@ -104,3 +104,6 @@ select, .folder-picker { height: 42px; color: #ecedf0; border: 1px solid #ffffff
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes indeterminate { from { transform: translateX(-110%); } to { transform: translateX(390%); } }
 @media (max-width: 820px) { main { width: calc(100% - 32px); } header { padding: 0 22px; } .analysis { grid-template-columns: 190px 1fr; } }
+.task-note { color: #c9b27c; margin-top: 6px; font-size: 12px; }
+.queue-summary { display: flex; align-items: center; gap: 12px; }
+.queue-summary button { padding: 5px 10px; border: 1px solid #ffffff14; border-radius: 7px; background: #ffffff08; font-size: 12px; }

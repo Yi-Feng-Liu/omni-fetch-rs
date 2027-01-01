@@ -2,7 +2,10 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { vi } from "vitest";
 import App from "./App";
 
-const { analyze, enqueue } = vi.hoisted(() => ({ analyze: vi.fn(), enqueue: vi.fn() }));
+const { analyze, enqueue, retry, clearFinished, onTaskChanged } = vi.hoisted(() => ({
+  analyze: vi.fn(), enqueue: vi.fn(), retry: vi.fn(), clearFinished: vi.fn(),
+  onTaskChanged: vi.fn().mockResolvedValue(() => undefined),
+}));
 const logins = vi.hoisted(() => ({
   instagram: { browserSource: "cookiesFile", cookieFilePath: "C:\\ig_cookies.txt" },
   patreon: { browserSource: "cookiesFile", cookieFilePath: "C:\\patreon_cookies.txt" },
@@ -15,9 +18,9 @@ vi.mock("./api", () => ({ api: {
   analyze,
   enqueue,
   saveSettings: vi.fn((value) => Promise.resolve(value)),
-  onTaskChanged: vi.fn().mockResolvedValue(() => undefined),
+  onTaskChanged,
   onProgress: vi.fn().mockResolvedValue(() => undefined),
-  cancel: vi.fn(), retry: vi.fn(), openFolder: vi.fn(), checkUpdate: vi.fn(), installUpdate: vi.fn(),
+  cancel: vi.fn(), retry, clearFinished, openFolder: vi.fn(), checkUpdate: vi.fn(), installUpdate: vi.fn(),
 } }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -126,7 +129,7 @@ describe("App", () => {
     });
     enqueue.mockResolvedValue({
       id: "task-ig", request: { outputFormat: "original" }, title: "Carousel", platform: "instagram",
-      status: "queued", percent: 0, outputs: [],
+      status: "queued", percent: 0, outputs: [], existingOutputs: 0,
     });
     render(<App />);
     await act(async () => undefined);
@@ -173,7 +176,7 @@ describe("App", () => {
     });
     enqueue.mockResolvedValue({
       id: "task-patreon", request: { outputFormat: "mp4", patreonVersion: "preview" },
-      title: "Patreon clip", platform: "patreon", status: "queued", percent: 0, outputs: [],
+      title: "Patreon clip", platform: "patreon", status: "queued", percent: 0, outputs: [], existingOutputs: 0,
     });
     render(<App />);
     await act(async () => undefined);
@@ -200,7 +203,7 @@ describe("App", () => {
     });
     enqueue.mockResolvedValue({
       id: "task-x", request: { outputFormat: "original" }, title: "X post", platform: "twitter",
-      status: "queued", percent: 0, outputs: [],
+      status: "queued", percent: 0, outputs: [], existingOutputs: 0,
     });
     render(<App />);
     await act(async () => undefined);
@@ -217,11 +220,33 @@ describe("App", () => {
     await act(async () => undefined);
   });
 
+  it("marks existing files, reports retry errors and clears ended tasks", async () => {
+    const task = { request: { outputFormat: "mp4" }, platform: "youtube", percent: 100, outputs: [], existingOutputs: 0 };
+    retry.mockRejectedValue("找不到指定的下載任務。");
+    clearFinished.mockResolvedValue(["done", "failed"]);
+    render(<App />);
+    await act(async () => undefined);
+    const publish = onTaskChanged.mock.lastCall![0];
+    act(() => {
+      publish({ ...task, id: "done", title: "Done", status: "completed", outputs: ["C:\\a.mp4"], existingOutputs: 1 });
+      publish({ ...task, id: "failed", title: "Failed", status: "failed" });
+      publish({ ...task, id: "waiting", title: "Waiting", status: "queued" });
+    });
+    expect(screen.getByText("檔案已存在，未重新下載")).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByTitle("重試")); });
+    expect(screen.getByRole("status")).toHaveTextContent("找不到指定的下載任務");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "清除已結束" })); });
+    expect(screen.queryByText("Done")).not.toBeInTheDocument();
+    expect(screen.queryByText("Failed")).not.toBeInTheDocument();
+    expect(screen.getByText("Waiting")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "清除已結束" })).not.toBeInTheDocument();
+  });
+
   it("passes the source page through analysis and download", async () => {
     analyze.mockResolvedValue(webMedia);
     enqueue.mockResolvedValue({
       id: "task-web", request: { outputFormat: "mp4" }, title: "Web video", platform: "web", status: "queued",
-      percent: 0, outputs: [],
+      percent: 0, outputs: [], existingOutputs: 0,
     });
     render(<App />);
     await act(async () => undefined);
