@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  CheckCircle2, CircleAlert, Download, ExternalLink, FolderOpen, Image, Instagram, PlaySquare,
-  Globe2, LoaderCircle, Music2, RefreshCw, RotateCcw, Settings2, ShieldCheck, Square,
-  Twitter, Video, Youtube,
+  CircleAlert, Download, FolderOpen, Image, LoaderCircle, Settings2, ShieldCheck, Video,
 } from "lucide-react";
 import { api } from "./api";
+import { bytes } from "./format";
+import { platformModes } from "./platforms";
+import { SettingsPanel } from "./SettingsPanel";
+import { TaskList, taskIsActive } from "./TaskList";
 import type {
   AppSettings, BrowserSource, DownloadTask, EngineInfo, LoginSource, MediaAnalysis, MediaItem, OutputFormat, Platform,
   ProgressEvent,
@@ -18,19 +20,6 @@ const initialSettings: AppSettings = {
   noticeAccepted: true,
 };
 
-const statusText: Record<DownloadTask["status"], string> = {
-  queued: "等待中", analyzing: "分析中", downloading: "下載中", converting: "轉檔中",
-  completed: "已完成", failed: "失敗", cancelled: "已取消",
-};
-
-const platformModes = {
-  instagram: { label: "Instagram", icon: Instagram, placeholder: "貼上 Instagram 貼文或 Reels 網址…", description: "PHOTOS · CAROUSELS · REELS" },
-  youtube: { label: "YouTube", icon: Youtube, placeholder: "貼上 YouTube 影片或 Shorts 網址…", description: "VIDEOS · SHORTS · MP3" },
-  patreon: { label: "Patreon", icon: PlaySquare, placeholder: "貼上 Patreon 影片貼文網址…", description: "" },
-  twitter: { label: "X (Twitter)", icon: Twitter, placeholder: "貼上 X (Twitter) 貼文網址…", description: "PHOTOS · VIDEOS · GIFS" },
-  web: { label: "一般網頁", icon: Globe2, placeholder: "貼上影片網頁或 .m3u8 網址…", description: "WEB VIDEO · HLS · M3U8" },
-} satisfies Record<Platform, { label: string; icon: typeof Instagram; placeholder: string; description: string }>;
-
 const noLogin: LoginSource = { browserSource: "none" };
 
 function isPatreonUrl(value: string) {
@@ -42,23 +31,6 @@ function errorText(error: unknown) {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
   return "發生未預期的錯誤，請稍後再試。";
-}
-
-function bytes(value?: number) {
-  if (!value) return "—";
-  const units = ["B", "KB", "MB", "GB"];
-  let amount = value;
-  let index = 0;
-  while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index += 1; }
-  return `${amount.toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
-}
-
-function taskIsActive(task: DownloadTask) {
-  return ["queued", "analyzing", "downloading", "converting"].includes(task.status);
-}
-
-function taskHasMeasuredProgress(task: DownloadTask) {
-  return task.percent > 0 || task.downloadedBytes !== undefined || Boolean(task.speed);
 }
 
 function platformLabel(platform: MediaAnalysis["platform"]) {
@@ -341,39 +313,13 @@ export default function App() {
 
         <section className="queue-section">
           <div className="section-heading"><div><span>DOWNLOAD QUEUE</span><h2>下載佇列</h2></div>{tasks.length > 0 && <div className="queue-summary"><small>{tasks.filter(taskIsActive).length} 個進行中</small>{tasks.some((task) => !taskIsActive(task)) && <button onClick={() => void run(clearFinished())}>清除已結束</button>}</div>}</div>
-          {tasks.length === 0 ? <div className="empty card"><div><Music2 /></div><h3>還沒有下載項目</h3><p>在上方貼上連結，分析後即可開始。</p></div> :
-            <div className="task-list">{tasks.map((task) => <article className="task card" key={task.id}>
-              <div className={`task-icon ${task.status}`}>{task.status === "completed" ? <CheckCircle2 /> : task.request.outputFormat === "mp3" ? <Music2 /> : <Video />}</div>
-              <div className="task-content">
-                <div className="task-title"><strong>{task.title}</strong><span className={task.status}>{statusText[task.status]}</span></div>
-                <div className="task-meta">{task.request.outputFormat.toUpperCase()}{task.request.patreonVersion === "preview" && " · 預覽"} · {bytes(task.downloadedBytes)}{task.totalBytes ? ` / ${bytes(task.totalBytes)}` : ""}{task.speed ? ` · ${task.speed}` : ""}{task.eta ? ` · 剩餘 ${task.eta}` : ""}{taskIsActive(task) && !taskHasMeasuredProgress(task) ? " · 等待下載資料…" : ""}</div>
-                {task.error && <div className="task-error">{task.error}</div>}
-                {taskIsActive(task) && <div className={`progress ${taskHasMeasuredProgress(task) ? "" : "indeterminate"}`}><i style={{ width: `${Math.max(2, task.percent)}%` }} /></div>}
-                {task.existingOutputs > 0 && <div className="task-note">{task.existingOutputs === task.outputs.length ? "檔案已存在，未重新下載" : `${task.existingOutputs} 個檔案已存在，未重新下載`}</div>}
-                {task.outputs.length > 0 && <div className="outputs">{task.outputs.map((item) => <button key={item} onClick={() => void run(api.openFolder(item))}><ExternalLink size={13} />{item.split(/[\\/]/).at(-1)}</button>)}</div>}
-              </div>
-              <div className="task-actions">
-                {taskIsActive(task) && <button title="取消" onClick={() => void run(api.cancel(task.id))}><Square size={16} /></button>}
-                {(task.status === "failed" || task.status === "cancelled") && <button title="重試" onClick={() => void run(api.retry(task.id))}><RotateCcw size={16} /></button>}
-                {task.status === "completed" && <button title="開啟資料夾" onClick={() => void run(api.openFolder(task.request.outputDirectory))}><FolderOpen size={16} /></button>}
-              </div>
-            </article>)}</div>}
+          <TaskList tasks={tasks} run={run} />
         </section>
       </main>
 
-      {showSettings && <div className="overlay" onMouseDown={() => setShowSettings(false)}><aside className="modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-title"><div><span>SETTINGS</span><h2>設定</h2></div><button onClick={() => setShowSettings(false)}>×</button></div>
-        <label>{mode.label} 登入來源<select aria-label={`${mode.label} 登入來源`} value={login.browserSource} onChange={(e) => void changeBrowserSource(e.target.value as BrowserSource)}>
-          <option value="none">不使用登入</option><option value="cookiesFile">cookies.txt（建議使用）</option><option value="chrome">Google Chrome</option><option value="edge">Microsoft Edge</option>
-        </select><small>每個平台分開記住登入來源；要設定其他平台，請先在主畫面切換。Chrome／Edge 在新版 Windows 上可能因 DPAPI 無法解密；cookies.txt 較穩定。</small></label>
-        {login.browserSource === "cookiesFile" && <label>Cookie 檔案
-          <button className="folder-picker" onClick={() => void chooseCookieFile()}><ShieldCheck size={17} /><span>{login.cookieFilePath?.split(/[\\/]/).at(-1) || "選擇 cookies.txt"}</span></button>
-          <small>只保存檔案路徑，不複製或顯示 Cookie 內容。登出該網站後 Cookie 可能失效。</small>
-        </label>}
-        <label>預設儲存位置<button className="folder-picker" onClick={() => void chooseDirectory()}><FolderOpen size={17} /><span>{settings.outputDirectory || "選擇資料夾"}</span></button></label>
-        <div className="engine-box"><div><b>yt-dlp（YouTube）</b><span>{engine?.ytDlpVersion || "偵測中…"}</span></div><div><b>gallery-dl（Instagram／X）</b><span>{engine?.galleryDlVersion || "偵測中…"}</span></div><div><b>FFmpeg</b><span>{engine?.ffmpegVersion || "偵測中…"}</span></div><button disabled={updating} onClick={() => void updateEngine()}>{updating ? <LoaderCircle className="spin" /> : <RefreshCw />}檢查 YouTube 引擎更新</button></div>
-        <button className="primary full" onClick={() => setShowSettings(false)}>完成</button>
-      </aside></div>}
+      {showSettings && <SettingsPanel platformLabel={mode.label} login={login} outputDirectory={settings.outputDirectory}
+        engine={engine} updating={updating} onBrowserSource={changeBrowserSource} onCookieFile={chooseCookieFile}
+        onDirectory={chooseDirectory} onUpdateEngine={updateEngine} onClose={() => setShowSettings(false)} />}
 
       {showNotice && <div className="overlay"><aside className="modal notice"><ShieldCheck size={36} /><span>BEFORE YOU START</span><h2>尊重內容，也保護自己。</h2><p>Omni Fetch 僅供下載你擁有、已獲授權，或平台允許下載的內容。請遵守著作權、服務條款與所在地法律。</p><button className="primary full" onClick={() => void acceptNotice()}>我了解並同意</button></aside></div>}
     </div>
