@@ -9,7 +9,7 @@ import { platformModes } from "./platforms";
 import { SettingsPanel } from "./SettingsPanel";
 import { TaskList, taskIsActive } from "./TaskList";
 import type {
-  AppSettings, BrowserSource, DownloadTask, EngineInfo, LoginSource, MediaAnalysis, MediaItem, OutputFormat, Platform,
+  AppSettings, BrowserSource, DownloadTask, Engine, EngineInfo, LoginSource, MediaAnalysis, MediaItem, OutputFormat, Platform,
   ProgressEvent,
 } from "./types";
 
@@ -19,6 +19,10 @@ const initialSettings: AppSettings = {
   logins: {},
   noticeAccepted: true,
 };
+
+const engines: { id: Engine; name: string }[] = [
+  { id: "ytDlp", name: "yt-dlp" }, { id: "galleryDl", name: "gallery-dl" },
+];
 
 const noLogin: LoginSource = { browserSource: "none" };
 
@@ -222,18 +226,24 @@ export default function App() {
     setShowNotice(false);
   }
 
-  async function updateEngine() {
-    setUpdating(true); setMessage("");
-    try {
-      const update = await api.checkUpdate();
-      if (!update.updateAvailable) setMessage(`下載引擎已是最新版（${update.currentVersion}）。`);
-      else {
-        setMessage(`正在安裝 yt-dlp ${update.latestVersion}…`);
-        const info = await api.installUpdate();
-        setEngine(info); setMessage(`下載引擎已更新至 ${info.ytDlpVersion}。`);
-      }
-    } catch (error) { setMessage(errorText(error)); }
-    finally { setUpdating(false); }
+  async function updateEngines() {
+    setUpdating(true);
+    const results: string[] = [];
+    for (const { id, name } of engines) {
+      const show = (text: string) => setMessage([...results, `${name} ${text}`].join("\n"));
+      // A problem with one engine must not keep the other from being updated.
+      try {
+        show("檢查中…");
+        const update = await api.checkUpdate(id);
+        if (update.updateAvailable) {
+          show(`正在安裝 ${update.latestVersion}…`);
+          setEngine(await api.installUpdate(id));
+          results.push(`${name} 已更新至 ${update.latestVersion}`);
+        } else results.push(`${name} 已是最新版（${update.currentVersion}）`);
+      } catch (error) { results.push(`${name} 更新失敗：${errorText(error)}`); }
+    }
+    setMessage(results.join("\n"));
+    setUpdating(false);
   }
 
   return (
@@ -270,7 +280,7 @@ export default function App() {
           <div className="trust"><ShieldCheck size={15} /> 僅使用你選擇的登入來源；Omni Fetch 不保存帳號密碼或 Cookie 內容。</div>
         </section>
 
-        {message && <div className="message" role="status"><CircleAlert size={18} />{message}<button onClick={() => setMessage("")}>×</button></div>}
+        {message && !showSettings && <div className="message" role="status"><CircleAlert size={18} />{message}<button onClick={() => setMessage("")}>×</button></div>}
 
         {analysis && <section className="analysis card">
           {analysis.thumbnail ? <img src={analysis.thumbnail} alt="媒體縮圖" /> : <div className="thumb-placeholder"><Video /></div>}
@@ -318,8 +328,8 @@ export default function App() {
       </main>
 
       {showSettings && <SettingsPanel platformLabel={mode.label} login={login} outputDirectory={settings.outputDirectory}
-        engine={engine} updating={updating} onBrowserSource={changeBrowserSource} onCookieFile={chooseCookieFile}
-        onDirectory={chooseDirectory} onUpdateEngine={updateEngine} onClose={() => setShowSettings(false)} />}
+        engine={engine} updating={updating} message={message} onBrowserSource={changeBrowserSource} onCookieFile={chooseCookieFile}
+        onDirectory={chooseDirectory} onUpdateEngines={updateEngines} onClose={() => setShowSettings(false)} />}
 
       {showNotice && <div className="overlay"><aside className="modal notice"><ShieldCheck size={36} /><span>BEFORE YOU START</span><h2>尊重內容，也保護自己。</h2><p>Omni Fetch 僅供下載你擁有、已獲授權，或平台允許下載的內容。請遵守著作權、服務條款與所在地法律。</p><button className="primary full" onClick={() => void acceptNotice()}>我了解並同意</button></aside></div>}
     </div>

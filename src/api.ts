@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
-  AnalyzeRequest, AppSettings, DownloadRequest, DownloadTask, EngineInfo,
+  AnalyzeRequest, AppSettings, DownloadRequest, DownloadTask, Engine, EngineInfo,
   EngineUpdateInfo, MediaAnalysis, ProgressEvent,
 } from "./types";
 
@@ -14,8 +14,8 @@ export const api = {
   settings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
   engineInfo: () => invoke<EngineInfo>("get_engine_info"),
-  checkUpdate: () => invoke<EngineUpdateInfo>("check_engine_update"),
-  installUpdate: () => invoke<EngineInfo>("install_engine_update"),
+  checkUpdate: (engine: Engine) => invoke<EngineUpdateInfo>("check_engine_update", { engine }),
+  installUpdate: (engine: Engine) => invoke<EngineInfo>("install_engine_update", { engine }),
   openFolder: (path: string) => invoke<void>("open_output_folder", { path }),
   onProgress: (handler: (event: ProgressEvent) => void): Promise<UnlistenFn> =>
     listen<ProgressEvent>("download://progress", ({ payload }) => handler(payload)),

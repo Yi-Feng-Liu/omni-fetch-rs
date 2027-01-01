@@ -46,7 +46,7 @@ impl PlatformAdapter for Twitter {
         }
         // A logged-in session starts with scripts of the X website, which an old engine cannot find.
         if mentions(text, &["ondemand.s", "client transaction", "abs.twimg.com"]) {
-            return Some("X 網站已改版，目前的下載引擎無法使用 X 登入。請更新 Omni Fetch；公開貼文可先在設定中改為不使用登入。".into());
+            return Some("X 網站已改版，目前的下載引擎無法使用 X 登入。請在設定中按「檢查引擎更新」；公開貼文可先在設定中改為不使用登入。".into());
         }
         // X answers the same for sensitive media without a login and for posts that are gone.
         if mentions(text, &["'unavailable'"]) {

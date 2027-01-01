@@ -88,6 +88,8 @@ export interface AppSettings {
   noticeAccepted: boolean;
 }
 
+export type Engine = "ytDlp" | "galleryDl";
+
 export interface EngineInfo {
   ytDlpVersion: string;
   galleryDlVersion: string;

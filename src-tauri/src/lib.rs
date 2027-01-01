@@ -1,4 +1,5 @@
 mod analysis;
+mod engines;
 mod errors;
 mod models;
 mod platforms;
@@ -9,12 +10,12 @@ mod tools;
 mod validation;
 
 use models::{
-    AnalyzeRequest, AppSettings, DownloadRequest, DownloadTask, EngineInfo, EngineUpdateInfo,
+    AnalyzeRequest, AppSettings, DownloadRequest, DownloadTask, Engine, EngineInfo, EngineUpdateInfo,
     MediaAnalysis,
 };
 use queue::AppState;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_opener::OpenerExt;
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -80,30 +81,22 @@ async fn get_engine_info(app: AppHandle) -> Result<EngineInfo, String> {
 }
 
 #[tauri::command]
-async fn check_engine_update(app: AppHandle) -> Result<EngineUpdateInfo, String> {
-    tools::check_update(&app).await
+async fn check_engine_update(app: AppHandle, engine: Engine) -> Result<EngineUpdateInfo, String> {
+    engines::check_update(&app, engine).await
 }
 
 #[tauri::command]
 async fn install_engine_update(
     app: AppHandle,
     state: State<'_, AppState>,
+    engine: Engine,
 ) -> Result<EngineInfo, String> {
     let _engines = state
         .engines
         .try_write()
         .map_err(|_| "請等待目前的分析、下載或更新完成後再更新引擎。")?;
-    let _ = app.emit(
-        "engine://update-state",
-        serde_json::json!({ "status": "downloading" }),
-    );
-    let result = tools::install_update(&app).await;
-    let payload = match &result {
-        Ok(info) => serde_json::json!({ "status": "completed", "version": info.yt_dlp_version }),
-        Err(message) => serde_json::json!({ "status": "failed", "message": message }),
-    };
-    let _ = app.emit("engine://update-state", payload);
-    result
+    engines::install_update(&app, engine).await?;
+    tools::engine_info(&app).await
 }
 
 #[tauri::command]
@@ -158,7 +151,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 {
                     let _engines = worker_state.engines.write().await;
-                    let _ = tools::record_engine_version(&handle).await;
+                    let _ = engines::record_versions(&handle).await;
                 }
                 queue::start_worker(handle, worker_state, receiver);
             });

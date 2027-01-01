@@ -193,6 +193,14 @@ fn known_platform<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Platform
     Ok(serde_json::from_value(platform).unwrap_or_default())
 }
 
+/// A download engine the app can update.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Engine {
+    YtDlp,
+    GalleryDl,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {

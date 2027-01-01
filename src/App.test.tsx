@@ -6,6 +6,7 @@ const { analyze, enqueue, retry, clearFinished, onTaskChanged } = vi.hoisted(() 
   analyze: vi.fn(), enqueue: vi.fn(), retry: vi.fn(), clearFinished: vi.fn(),
   onTaskChanged: vi.fn().mockResolvedValue(() => undefined),
 }));
+const { checkUpdate, installUpdate } = vi.hoisted(() => ({ checkUpdate: vi.fn(), installUpdate: vi.fn() }));
 const logins = vi.hoisted(() => ({
   instagram: { browserSource: "cookiesFile", cookieFilePath: "C:\\ig_cookies.txt" },
   patreon: { browserSource: "cookiesFile", cookieFilePath: "C:\\patreon_cookies.txt" },
@@ -20,7 +21,7 @@ vi.mock("./api", () => ({ api: {
   saveSettings: vi.fn((value) => Promise.resolve(value)),
   onTaskChanged,
   onProgress: vi.fn().mockResolvedValue(() => undefined),
-  cancel: vi.fn(), retry, clearFinished, openFolder: vi.fn(), checkUpdate: vi.fn(), installUpdate: vi.fn(),
+  cancel: vi.fn(), retry, clearFinished, openFolder: vi.fn(), checkUpdate, installUpdate,
 } }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -240,6 +241,20 @@ describe("App", () => {
     expect(screen.queryByText("Failed")).not.toBeInTheDocument();
     expect(screen.getByText("Waiting")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "清除已結束" })).not.toBeInTheDocument();
+  });
+
+  it("updates each engine even when another one fails", async () => {
+    checkUpdate.mockImplementation((engine) => engine === "ytDlp"
+      ? Promise.reject("無法連線至 GitHub 檢查更新。")
+      : Promise.resolve({ currentVersion: "1.33.0-dev:2027.01.01", latestVersion: "2027.01.02", updateAvailable: true }));
+    installUpdate.mockResolvedValue({ ytDlpVersion: "2026.12.12", galleryDlVersion: "1.33.0-dev:2027.01.02", ffmpegVersion: "9", source: "bundled" });
+    render(<App />);
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "檢查引擎更新" })); });
+    expect(installUpdate.mock.calls).toEqual([["galleryDl"]]);
+    expect(screen.getByRole("status")).toHaveTextContent("yt-dlp 更新失敗：無法連線至 GitHub 檢查更新。 gallery-dl 已更新至 2027.01.02");
+    expect(screen.getByText("1.33.0-dev:2027.01.02")).toBeInTheDocument();
   });
 
   it("passes the source page through analysis and download", async () => {

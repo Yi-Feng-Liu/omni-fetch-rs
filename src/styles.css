@@ -107,3 +107,4 @@ select, .folder-picker { height: 42px; color: #ecedf0; border: 1px solid #ffffff
 .task-note { color: #c9b27c; margin-top: 6px; font-size: 12px; }
 .queue-summary { display: flex; align-items: center; gap: 12px; }
 .queue-summary button { padding: 5px 10px; border: 1px solid #ffffff14; border-radius: 7px; background: #ffffff08; font-size: 12px; }
+.modal .message { margin: 0; font-size: 13px; line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }

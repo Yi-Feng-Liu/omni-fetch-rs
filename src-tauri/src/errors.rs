@@ -115,7 +115,7 @@ mod tests {
         assert!(!explain("timed out: https://x.com/user/status/4294034011").contains("登入"));
         assert!(explain("AbortExtraction: 'Unavailable'").contains("敏感內容"));
         let outdated = explain("HttpError: '404 Not Found' for 'https://abs.twimg.com/responsive-web/client-web/ondemand.s.Nonea.js'");
-        assert!(outdated.contains("更新 Omni Fetch") && !outdated.contains("刪除"));
+        assert!(outdated.contains("檢查引擎更新") && !outdated.contains("刪除"));
         assert!(explain("429 Too Many Requests").contains("稍候"));
         assert!(explain("could not copy Chrome cookie database").contains("Cookie"));
     }

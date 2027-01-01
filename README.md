@@ -46,7 +46,7 @@ pnpm tauri build
 - App 一次只開啟一個視窗，關閉時會停止進行中的下載。
 - App 使用 `cookies.txt` 時只保存檔案路徑，不複製、顯示或記錄 Cookie 內容。
 - YouTube 需要 JavaScript 執行環境。yt-dlp 會優先使用電腦上的 Deno 2.3 或 Node.js 22 以上版本，都沒有時使用內建的 QuickJS，分析會多花約 10 秒。
-- 使用者更新的 yt-dlp 儲存在 App Local Data；內建引擎永遠保留為回退版本，新版 App 內建的引擎較新時會改用內建版。
+- 設定中的「檢查引擎更新」會分別更新 yt-dlp 與 gallery-dl。更新檔來自與內建版本相同的 GitHub 發布頁，安裝前會以 GitHub 提供的 SHA-256 驗證並試跑。更新後的引擎儲存在 App Local Data；內建引擎永遠保留為回退版本，新版 App 內建的引擎較新時會改用內建版。
 
 ## 第一版限制
 
