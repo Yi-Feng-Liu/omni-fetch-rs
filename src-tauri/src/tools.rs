@@ -35,78 +35,42 @@ fn binary_name(name: &str) -> String {
     }
 }
 
-fn first_existing(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    candidates.into_iter().find(|path| path.is_file())
+/// Looks beside the executable, then in the resources, then (debug only) in `binaries`.
+fn bundled_tool(app: &AppHandle, name: &str) -> Option<PathBuf> {
+    let executable_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    let directories = [executable_dir, app.path().resource_dir().ok()];
+    #[cfg(debug_assertions)]
+    let directories = directories
+        .into_iter()
+        .chain([Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries"))]);
+    directories
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(binary_name(name)))
+        .find(|path| path.is_file())
 }
 
 pub fn paths(app: &AppHandle) -> Result<ToolPaths, String> {
-    let local = app
+    let updated = app
         .path()
         .app_local_data_dir()
-        .map_err(|_| "無法取得 App Data 路徑。")?;
-    let updated = local.join("engine").join(binary_name("yt-dlp"));
-    let executable_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let resource_dir = app.path().resource_dir().ok();
-    let dev_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    let target = "x86_64-pc-windows-msvc";
-    let bundled_name = if cfg!(windows) {
-        format!("yt-dlp-{target}.exe")
-    } else {
-        format!("yt-dlp-{target}")
-    };
-    let bundled = first_existing(
-        executable_dir
-            .iter()
-            .chain(resource_dir.iter())
-            .map(|dir| dir.join(binary_name("yt-dlp")))
-            .chain([
-                dev_dir.join(binary_name("yt-dlp")),
-                dev_dir.join(&bundled_name),
-            ]),
-    );
+        .map_err(|_| "無法取得 App Data 路徑。")?
+        .join("engine")
+        .join(binary_name("yt-dlp"));
     let (ytdlp, source) = if updated.is_file() {
         (updated, "updated")
-    } else if let Some(path) = bundled {
+    } else if let Some(path) = bundled_tool(app, "yt-dlp") {
         (path, "bundled")
     } else {
         (PathBuf::from(binary_name("yt-dlp")), "system")
     };
-
-    let gallery_bundled_name = if cfg!(windows) {
-        format!("gallery-dl-{target}.exe")
-    } else {
-        format!("gallery-dl-{target}")
-    };
-    let gallerydl = first_existing(
-        executable_dir
-            .iter()
-            .chain(resource_dir.iter())
-            .map(|dir| dir.join(binary_name("gallery-dl")))
-            .chain([
-                dev_dir.join(binary_name("gallery-dl")),
-                dev_dir.join(gallery_bundled_name),
-                PathBuf::from(binary_name("gallery-dl")),
-            ]),
-    )
-    .unwrap_or_else(|| PathBuf::from(binary_name("gallery-dl")));
-
-    let ffmpeg = first_existing(
-        executable_dir
-            .iter()
-            .chain(resource_dir.iter())
-            .map(|dir| dir.join(binary_name("ffmpeg")))
-            .chain([
-                dev_dir.join(binary_name("ffmpeg")),
-                dev_dir.join(format!("ffmpeg-{target}.exe")),
-                PathBuf::from(binary_name("ffmpeg")),
-            ]),
-    );
     Ok(ToolPaths {
         ytdlp,
-        gallerydl,
-        ffmpeg_dir: ffmpeg.and_then(|p| p.parent().map(Path::to_path_buf)),
+        gallerydl: bundled_tool(app, "gallery-dl")
+            .unwrap_or_else(|| PathBuf::from(binary_name("gallery-dl"))),
+        ffmpeg_dir: bundled_tool(app, "ffmpeg").and_then(|path| path.parent().map(Path::to_path_buf)),
         source: source.into(),
     })
 }

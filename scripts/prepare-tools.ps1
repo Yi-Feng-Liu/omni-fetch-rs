@@ -21,7 +21,9 @@ if (-not $workRoot.StartsWith("$binaryRoot$([IO.Path]::DirectorySeparatorChar)",
 # unchanged manifest with intact files needs no download.
 $stampPath = Join-Path $binaryDirectory ".prepared.json"
 $toolNames = @("yt-dlp", "gallery-dl", "ffmpeg", "ffprobe")
-$preparedFiles = @($toolNames | ForEach-Object { "$_-$target.exe"; "$_.exe" })
+# Only files with the target suffix are bundled. ffprobe is for the ignored tests: yt-dlp
+# falls back to ffmpeg without it, and leaving it out saves about 100 MB.
+$preparedFiles = @($toolNames | ForEach-Object { if ($_ -ne "ffprobe") { "$_-$target.exe" }; "$_.exe" })
 $sourceHashes = @($manifest.ytDlp.sha256, $manifest.galleryDl.sha256, $manifest.ffmpeg.sha256) -join ","
 
 function Test-Prepared {
@@ -94,7 +96,6 @@ try {
     $ffprobe = Get-ChildItem -LiteralPath $ffmpegExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
     if (-not $ffmpeg -or -not $ffprobe) { throw "FFmpeg archive does not contain ffmpeg.exe and ffprobe.exe" }
     Copy-Item -LiteralPath $ffmpeg.FullName -Destination (Join-Path $binaryDirectory "ffmpeg-$target.exe") -Force
-    Copy-Item -LiteralPath $ffprobe.FullName -Destination (Join-Path $binaryDirectory "ffprobe-$target.exe") -Force
     Copy-Item -LiteralPath $ffmpeg.FullName -Destination (Join-Path $binaryDirectory "ffmpeg.exe") -Force
     Copy-Item -LiteralPath $ffprobe.FullName -Destination (Join-Path $binaryDirectory "ffprobe.exe") -Force
 
