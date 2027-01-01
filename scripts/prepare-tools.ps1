@@ -20,11 +20,11 @@ if (-not $workRoot.StartsWith("$binaryRoot$([IO.Path]::DirectorySeparatorChar)",
 # The stamp lists the archive hashes and the hash of every prepared file, so an
 # unchanged manifest with intact files needs no download.
 $stampPath = Join-Path $binaryDirectory ".prepared.json"
-$toolNames = @("yt-dlp", "gallery-dl", "ffmpeg", "ffprobe")
+$toolNames = @("yt-dlp", "gallery-dl", "qjs", "ffmpeg", "ffprobe")
 # Only files with the target suffix are bundled. ffprobe is for the ignored tests: yt-dlp
 # falls back to ffmpeg without it, and leaving it out saves about 100 MB.
 $preparedFiles = @($toolNames | ForEach-Object { if ($_ -ne "ffprobe") { "$_-$target.exe" }; "$_.exe" })
-$sourceHashes = @($manifest.ytDlp.sha256, $manifest.galleryDl.sha256, $manifest.ffmpeg.sha256) -join ","
+$sourceHashes = @($manifest.ytDlp.sha256, $manifest.galleryDl.sha256, $manifest.quickJs.sha256, $manifest.ffmpeg.sha256) -join ","
 
 function Test-Prepared {
     if (-not (Test-Path -LiteralPath $stampPath)) { return $false }
@@ -86,6 +86,11 @@ try {
     Get-VerifiedDownload -Uri $manifest.galleryDl.assetUrl -Destination $galleryDlDownload -ExpectedChecksum $manifest.galleryDl.sha256
     Copy-Item -LiteralPath $galleryDlDownload -Destination (Join-Path $binaryDirectory "gallery-dl-$target.exe") -Force
     Copy-Item -LiteralPath $galleryDlDownload -Destination (Join-Path $binaryDirectory "gallery-dl.exe") -Force
+
+    $quickJsDownload = Join-Path $workDirectory "qjs.exe"
+    Get-VerifiedDownload -Uri $manifest.quickJs.assetUrl -Destination $quickJsDownload -ExpectedChecksum $manifest.quickJs.sha256
+    Copy-Item -LiteralPath $quickJsDownload -Destination (Join-Path $binaryDirectory "qjs-$target.exe") -Force
+    Copy-Item -LiteralPath $quickJsDownload -Destination (Join-Path $binaryDirectory "qjs.exe") -Force
 
     $ffmpegArchive = Join-Path $workDirectory "ffmpeg.zip"
     $ffmpegExtract = Join-Path $workDirectory "ffmpeg"

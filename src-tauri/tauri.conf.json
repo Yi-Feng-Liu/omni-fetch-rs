@@ -32,6 +32,7 @@
     "externalBin": [
       "binaries/yt-dlp",
       "binaries/gallery-dl",
+      "binaries/qjs",
       "binaries/ffmpeg"
     ],
     "windows": {

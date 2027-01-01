@@ -144,6 +144,20 @@ fn authentication_args(
     }
 }
 
+/// YouTube needs a JavaScript runtime. yt-dlp takes the best usable one: Deno (enabled by
+/// default), then Node.js 22 or newer, then the slower QuickJS that comes with the app.
+fn js_runtime_args(has_config: bool, quickjs: Option<&Path>) -> Vec<String> {
+    let mut args = Vec::new();
+    // A configuration may name the location of Node.js, which this would override.
+    if !has_config {
+        args.extend(["--js-runtimes".into(), "node".into()]);
+    }
+    if let Some(path) = quickjs {
+        args.extend(["--js-runtimes".into(), format!("quickjs:{}", path.display())]);
+    }
+    args
+}
+
 pub fn ytdlp_command(
     app: &AppHandle,
     browser: BrowserSource,
@@ -162,8 +176,9 @@ pub fn ytdlp_command(
     }
     // yt-dlp only reads the configuration beside itself, so keep using the one of an updated
     // engine after the app returns to the bundled engine.
-    let config = engine_dir(app)?.join("yt-dlp.conf");
-    if tools.source == "bundled" && config.is_file() {
+    let config = Some(engine_dir(app)?.join("yt-dlp.conf")).filter(|path| path.is_file());
+    command.args(js_runtime_args(config.is_some(), bundled_tool(app, "qjs").as_deref()));
+    if let Some(config) = config.filter(|_| tools.source == "bundled") {
         command.arg("--config-locations").arg(config);
     }
     command.args(authentication_args(browser, cookie_file_path)?);
@@ -376,6 +391,17 @@ mod tests {
         assert!(!use_updated(Some("2026.08.19"), "2027.01.01"));
         assert!(use_updated(None, "2027.01.01"));
         assert!(is_newer(&BUNDLED_YTDLP, ""), "the manifest names the bundled version");
+    }
+
+    #[test]
+    fn offers_node_and_the_bundled_runtime() {
+        let quickjs = Path::new("C:\\app\\qjs.exe");
+        assert_eq!(
+            js_runtime_args(false, Some(quickjs)),
+            ["--js-runtimes", "node", "--js-runtimes", "quickjs:C:\\app\\qjs.exe"]
+        );
+        assert_eq!(js_runtime_args(true, Some(quickjs)), ["--js-runtimes", "quickjs:C:\\app\\qjs.exe"]);
+        assert_eq!(js_runtime_args(false, None), ["--js-runtimes", "node"]);
     }
 
     #[test]

@@ -24,7 +24,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 pnpm tauri build
 ```
 
-`prepare-tools.ps1` 只接受 HTTPS 上游檔案，並依官方校驗清單驗證 SHA-256。工具已符合 `tools-manifest.json` 時會略過下載。安裝檔包含 yt-dlp、gallery-dl 與 ffmpeg；ffprobe 只供開發測試。產生的執行檔位於 `src-tauri/binaries` 且不納入版本控制。
+`prepare-tools.ps1` 只接受 HTTPS 上游檔案，並依官方校驗清單驗證 SHA-256。工具已符合 `tools-manifest.json` 時會略過下載。安裝檔包含 yt-dlp、gallery-dl、QuickJS 與 ffmpeg；ffprobe 只供開發測試。產生的執行檔位於 `src-tauri/binaries` 且不納入版本控制。
 
 ## 架構
 
@@ -45,6 +45,7 @@ pnpm tauri build
 - 相同的下載在進行中只會排入一次。重試沿用原任務，已結束的任務可從佇列清除，檔案會保留。
 - App 一次只開啟一個視窗，關閉時會停止進行中的下載。
 - App 使用 `cookies.txt` 時只保存檔案路徑，不複製、顯示或記錄 Cookie 內容。
+- YouTube 需要 JavaScript 執行環境。yt-dlp 會優先使用電腦上的 Deno 2.3 或 Node.js 22 以上版本，都沒有時使用內建的 QuickJS，分析會多花約 10 秒。
 - 使用者更新的 yt-dlp 儲存在 App Local Data；內建引擎永遠保留為回退版本，新版 App 內建的引擎較新時會改用內建版。
 
 ## 第一版限制
