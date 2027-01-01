@@ -1,22 +1,30 @@
-# YouTube 年齡限制影片排查交接
+# YouTube 年齡限制影片：已於 0.2.7 修正
 
 ## 症狀與原因
 
-使用者以符合年齡資格的帳號在 YouTube 網頁上可以播放影片 `Lqq9H2Cz32M`。Omni Fetch 已選取該帳號匯出的 `cookies.txt`，更新 yt-dlp 至 `2026.11.23` 後，分析仍回報 `Sorry, this content is age-restricted. This video is age-restricted and only available on YouTube`。
+帳號符合年齡資格、`cookies.txt` 也有效，分析影片 `Lqq9H2Cz32M` 仍然失敗。YouTube 要求執行 JavaScript 才提供影片網址，而 yt-dlp 預設只會使用 Deno；Omni Fetch 過去沒有附帶執行環境，也沒有啟用電腦上的 Node.js。 [yt-dlp EJS 文件](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
-使用同一引擎版本及同一份 Cookie 進行對照測試。yt-dlp 能辨識 YouTube 帳號 Cookie。原本的分析指令結束碼為 `1`。加上 `--js-runtimes node` 並使用本機 Node.js `v24.19.0` 後，結束碼為 `0`，分析結果包含 39 種格式。yt-dlp 支援 Node.js 22 及以上版本，使用 Node 時須明確啟用。 [yt-dlp EJS 文件](https://github.com/yt-dlp/yt-dlp/wiki/EJS#node)
+內建的 yt-dlp 2026.08.19 即使有執行環境，也解不開 2027-01-01 當時的驗證，因此一併升級到 2026.12.12。
 
-## 已套用的本機修正
+## 修正內容
 
-在 Omni Fetch 更新版 `yt-dlp.exe` 的同一目錄建立 `yt-dlp.conf`。Windows 上的目錄為 `%LOCALAPPDATA%\app.omnifetch.desktop\engine\`。設定內容如下，其他電腦請依實際的 Node 安裝位置調整路徑。
+- `src-tauri/src/tools.rs` 的 `js_runtime_args` 提供 Node.js 與內建 QuickJS。yt-dlp 自行檢查版本，依 Deno、Node.js 22 以上、QuickJS 的順序選用。分析與下載共用此設定。
+- 安裝檔附帶 QuickJS-NG 0.19.0，版本與雜湊記錄在 `tools-manifest.json`。
+- 先前在 `%LOCALAPPDATA%\app.omnifetch.desktop\engine\` 手動建立的 `yt-dlp.conf` 不再需要。檔案存在時仍會讀取，且不會覆蓋其中的 Node.js 路徑。
 
-```text
---js-runtimes "node:C:/Program Files/nodejs/node.exe"
-```
+## 驗證結果
 
-已確認 yt-dlp 自動讀取該設定。用 Omni Fetch 相同的分析參數重測，即使命令列未另外指定執行環境，也能取得 39 種格式。測試使用 Cookie 暫存副本，結束後已移除副本，原始 Cookie 檔保持原樣。 [yt-dlp 設定檔文件](https://github.com/yt-dlp/yt-dlp#configuration)
+使用 yt-dlp 2026.12.12 與同一份有效 Cookie 的副本：
 
-## 驗證範圍
+| 執行環境 | 結果 | 時間 |
+|---|---|---|
+| 無 | 失敗，只有圖片 | 3 秒 |
+| Node.js 24.19.0 | 39 種格式，最高 2160p | 5 秒 |
+| QuickJS-NG 0.19.0 | 39 種格式，最高 2160p | 20 秒 |
 
-- 已驗證 yt-dlp 的影片分析。完整下載尚未驗證。
-- 修正目前位於該台電腦的引擎目錄。若要讓安裝包支援此行為，可從 `src-tauri/src/tools.rs` 的 `ytdlp_command` 著手，該函式同時供分析與下載使用。整合時需確認有可用 Node.js 和未安裝 Node.js 的電腦都能正常使用各自支援的下載流程。
+在 PATH 沒有 Node.js 的情況下，App 以 QuickJS 完成該影片的 144p MP4 下載。Deno 未實測。
+
+## 再次失敗時
+
+1. 出現「需要登入」時，先檢查 `cookies.txt` 是否含有 `LOGIN_INFO`；沒有就重新匯出。
+2. Cookie 有效但仍無法分析時，先更新 yt-dlp。YouTube 的驗證會改變，舊版可能無法處理。
