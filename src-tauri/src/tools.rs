@@ -3,17 +3,27 @@ use crate::{
     validation::validate_cookie_file,
 };
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
 };
 use tauri::{AppHandle, Manager};
 use tokio::{fs, process::Command};
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-const DOWNLOAD_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const SUMS_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+const VERSION_FILE: &str = "version.txt";
+const RELEASES_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/download";
+
+/// Version of the yt-dlp bundled with this build.
+static BUNDLED_YTDLP: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(include_str!("../../tools-manifest.json"))
+        .ok()
+        .and_then(|manifest| manifest.pointer("/ytDlp/version")?.as_str().map(str::to_string))
+        .unwrap_or_default()
+});
 
 #[derive(Deserialize)]
 struct Release {
@@ -52,19 +62,42 @@ fn bundled_tool(app: &AppHandle, name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-pub fn paths(app: &AppHandle) -> Result<ToolPaths, String> {
-    let updated = app
+fn engine_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
         .path()
         .app_local_data_dir()
         .map_err(|_| "無法取得 App Data 路徑。")?
-        .join("engine")
-        .join(binary_name("yt-dlp"));
-    let (ytdlp, source) = if updated.is_file() {
-        (updated, "updated")
-    } else if let Some(path) = bundled_tool(app, "yt-dlp") {
-        (path, "bundled")
-    } else {
-        (PathBuf::from(binary_name("yt-dlp")), "system")
+        .join("engine"))
+}
+
+/// Compares dotted version numbers; anything else counts as the oldest version.
+fn is_newer(version: &str, than: &str) -> bool {
+    let numbers = |text: &str| {
+        text.trim()
+            .split('.')
+            .map(|part| part.parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    };
+    numbers(version) > numbers(than)
+}
+
+/// An engine from an update stays in use until the app bundles a newer one.
+fn use_updated(updated_version: Option<&str>, bundled_version: &str) -> bool {
+    !updated_version.is_some_and(|version| is_newer(bundled_version, version))
+}
+
+pub fn paths(app: &AppHandle) -> Result<ToolPaths, String> {
+    let dir = engine_dir(app)?;
+    let updated = dir.join(binary_name("yt-dlp"));
+    let bundled = bundled_tool(app, "yt-dlp");
+    let version = std::fs::read_to_string(dir.join(VERSION_FILE)).ok();
+    let (ytdlp, source) = match bundled {
+        Some(path) if !updated.is_file() || !use_updated(version.as_deref(), &BUNDLED_YTDLP) => {
+            (path, "bundled")
+        }
+        _ if updated.is_file() => (updated, "updated"),
+        _ => (PathBuf::from(binary_name("yt-dlp")), "system"),
     };
     Ok(ToolPaths {
         ytdlp,
@@ -127,8 +160,27 @@ pub fn ytdlp_command(
     if let Some(dir) = tools.ffmpeg_dir {
         command.arg("--ffmpeg-location").arg(dir);
     }
+    // yt-dlp only reads the configuration beside itself, so keep using the one of an updated
+    // engine after the app returns to the bundled engine.
+    let config = engine_dir(app)?.join("yt-dlp.conf");
+    if tools.source == "bundled" && config.is_file() {
+        command.arg("--config-locations").arg(config);
+    }
     command.args(authentication_args(browser, cookie_file_path)?);
     Ok(command)
+}
+
+/// Updates up to app version 0.2.5 did not record which version they installed.
+pub async fn record_engine_version(app: &AppHandle) -> Result<(), String> {
+    let dir = engine_dir(app)?;
+    let engine = dir.join(binary_name("yt-dlp"));
+    if engine.is_file() && !dir.join(VERSION_FILE).exists() {
+        let version = command_version(&engine, "--version").await;
+        if is_newer(&version, "") {
+            let _ = fs::write(dir.join(VERSION_FILE), version).await;
+        }
+    }
+    Ok(())
 }
 
 async fn command_version(path: &Path, arg: &str) -> String {
@@ -194,17 +246,23 @@ pub async fn check_update(app: &AppHandle) -> Result<EngineUpdateInfo, String> {
         .map_err(|_| "更新資訊格式不正確。")?;
     let latest = release.tag_name.trim_start_matches('v').to_string();
     Ok(EngineUpdateInfo {
-        update_available: current != latest,
+        update_available: is_newer(&latest, &current),
         current_version: current,
         latest_version: latest,
     })
 }
 
 pub async fn install_update(app: &AppHandle) -> Result<EngineInfo, String> {
+    let update = check_update(app).await?;
+    if !update.update_available {
+        return engine_info(app).await;
+    }
+    let version = update.latest_version;
     let http = client()?;
+    // Both files come from the same release, even if a newer one appears meanwhile.
     let (binary, sums) = tokio::try_join!(
         async {
-            http.get(DOWNLOAD_URL)
+            http.get(format!("{RELEASES_URL}/{version}/yt-dlp.exe"))
                 .send()
                 .await
                 .map_err(|_| "下載 yt-dlp 更新失敗。")?
@@ -215,7 +273,7 @@ pub async fn install_update(app: &AppHandle) -> Result<EngineInfo, String> {
                 .map_err(|_| "讀取 yt-dlp 更新失敗。")
         },
         async {
-            http.get(SUMS_URL)
+            http.get(format!("{RELEASES_URL}/{version}/SHA2-256SUMS"))
                 .send()
                 .await
                 .map_err(|_| "下載更新校驗碼失敗。")?
@@ -236,11 +294,7 @@ pub async fn install_update(app: &AppHandle) -> Result<EngineInfo, String> {
         return Err("下載引擎校驗失敗，已拒絕安裝。".into());
     }
 
-    let dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "無法取得 App Data 路徑。")?
-        .join("engine");
+    let dir = engine_dir(app)?;
     fs::create_dir_all(&dir)
         .await
         .map_err(|_| "無法建立下載引擎資料夾。")?;
@@ -249,11 +303,12 @@ pub async fn install_update(app: &AppHandle) -> Result<EngineInfo, String> {
     fs::write(&temporary, &binary)
         .await
         .map_err(|_| "無法寫入下載引擎更新。")?;
-    let version = command_version(&temporary, "--version").await;
-    if version == "未安裝" {
+    if command_version(&temporary, "--version").await == "未安裝" {
         let _ = fs::remove_file(&temporary).await;
         return Err("新版下載引擎健康檢查失敗。".into());
     }
+    // Without this file the installed version is detected again at the next start.
+    let _ = fs::remove_file(dir.join(VERSION_FILE)).await;
     let backup = dir.join("yt-dlp.previous.exe");
     if backup.exists() {
         let _ = fs::remove_file(&backup).await;
@@ -272,7 +327,22 @@ pub async fn install_update(app: &AppHandle) -> Result<EngineInfo, String> {
     if backup.exists() {
         let _ = fs::remove_file(&backup).await;
     }
+    let _ = fs::write(dir.join(VERSION_FILE), &version).await;
     engine_info(app).await
+}
+
+/// Ends a process and everything it started, waiting until that is done.
+pub(crate) fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x08000000)
+            .output();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
 }
 
 trait WindowsCommandExt {
@@ -295,6 +365,18 @@ impl WindowsCommandExt for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_the_newer_engine() {
+        assert!(is_newer("2026.11.23", "2026.08.19"));
+        assert!(is_newer("2026.11.23.1", "2026.11.23"));
+        assert!(!is_newer("2026.08.19", "2026.08.19"));
+        assert!(is_newer("2026.08.19", "未安裝"));
+        assert!(use_updated(Some("2026.11.23\n"), "2026.08.19"));
+        assert!(!use_updated(Some("2026.08.19"), "2027.01.01"));
+        assert!(use_updated(None, "2027.01.01"));
+        assert!(is_newer(&BUNDLED_YTDLP, ""), "the manifest names the bundled version");
+    }
 
     #[test]
     fn builds_browser_authentication_arguments() {

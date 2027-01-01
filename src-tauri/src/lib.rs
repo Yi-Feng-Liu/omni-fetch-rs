@@ -10,11 +10,11 @@ mod validation;
 
 use models::{
     AnalyzeRequest, AppSettings, DownloadRequest, DownloadTask, EngineInfo, EngineUpdateInfo,
-    MediaAnalysis, TaskStatus,
+    MediaAnalysis,
 };
 use queue::AppState;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_opener::OpenerExt;
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -26,7 +26,12 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-async fn analyze_url(app: AppHandle, request: AnalyzeRequest) -> Result<MediaAnalysis, String> {
+async fn analyze_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: AnalyzeRequest,
+) -> Result<MediaAnalysis, String> {
+    let _engines = state.engines.read().await;
     analysis::analyze(&app, request).await
 }
 
@@ -84,15 +89,10 @@ async fn install_engine_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<EngineInfo, String> {
-    let active = state.tasks.read().await.values().any(|entry| {
-        matches!(
-            entry.task.status,
-            TaskStatus::Analyzing | TaskStatus::Downloading | TaskStatus::Converting
-        )
-    });
-    if active {
-        return Err("請等待目前的下載與轉檔任務完成後再更新引擎。".into());
-    }
+    let _engines = state
+        .engines
+        .try_write()
+        .map_err(|_| "請等待目前的分析、下載或更新完成後再更新引擎。")?;
     let _ = app.emit(
         "engine://update-state",
         serde_json::json!({ "status": "downloading" }),
@@ -143,11 +143,25 @@ pub fn run() {
     let (state, receiver) = queue::create();
     let worker_state = state.clone();
     tauri::Builder::default()
+        // Two instances could write the same partial files and settings.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
-            queue::start_worker(app.handle().clone(), worker_state, receiver);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                {
+                    let _engines = worker_state.engines.write().await;
+                    let _ = tools::record_engine_version(&handle).await;
+                }
+                queue::start_worker(handle, worker_state, receiver);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -163,6 +177,11 @@ pub fn run() {
             install_engine_update,
             open_output_folder,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Omni Fetch");
+        .build(tauri::generate_context!())
+        .expect("failed to run Omni Fetch")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<AppState>().stop_all();
+            }
+        });
 }

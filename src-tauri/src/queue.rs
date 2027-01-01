@@ -12,7 +12,7 @@ use crate::{
         validate_media_url, validate_output_directory, validate_output_filename, validate_source_page_url,
     },
 };
-use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::{Arc, Mutex}};
 use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
@@ -33,6 +33,9 @@ pub struct Entry {
 pub struct AppState {
     pub tasks: Arc<RwLock<HashMap<String, Entry>>>,
     sender: mpsc::UnboundedSender<Job>,
+    /// Read while an engine is in use, written while one is replaced.
+    pub engines: Arc<RwLock<()>>,
+    running: Arc<Mutex<Option<u32>>>,
 }
 
 pub(crate) struct Job {
@@ -47,12 +50,32 @@ enum Outcome {
     Failed(String),
 }
 
+impl AppState {
+    fn set_running(&self, pid: Option<u32>) {
+        *self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = pid;
+    }
+
+    /// Ends the engine and its children before the app exits. Windows would keep them running,
+    /// and they could then write the same partial file as the next start of the app.
+    pub fn stop_all(&self) {
+        for entry in self.tasks.blocking_read().values() {
+            entry.token.cancel();
+        }
+        let pid = self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(pid) = pid {
+            tools::kill_tree(pid);
+        }
+    }
+}
+
 pub fn create() -> (AppState, mpsc::UnboundedReceiver<Job>) {
     let (sender, receiver) = mpsc::unbounded_channel();
     (
         AppState {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             sender,
+            engines: Arc::default(),
+            running: Arc::default(),
         },
         receiver,
     )
@@ -267,6 +290,7 @@ async fn begin(state: &AppState, job: &Job) -> Option<DownloadTask> {
 pub fn start_worker(app: AppHandle, state: AppState, mut receiver: mpsc::UnboundedReceiver<Job>) {
     tauri::async_runtime::spawn(async move {
         while let Some(job) = receiver.recv().await {
+            let _engines = state.engines.read().await;
             let Some(task) = begin(&state, &job).await else {
                 continue;
             };
@@ -473,6 +497,7 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Job) -> Outcome {
         return Outcome::Failed("無法啟動下載引擎，請執行工具準備腳本或重新安裝。".into());
     };
     let pid = child.id();
+    state.set_running(pid);
     let (sender, mut lines) = mpsc::channel(128);
     if let Some(stdout) = child.stdout.take() {
         forward_lines(stdout, false, sender.clone());
@@ -525,6 +550,7 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Job) -> Outcome {
         }
     }
     let status = child.wait().await.ok();
+    state.set_running(None);
     if job.token.is_cancelled() {
         Outcome::Cancelled
     } else if status.is_some_and(|status| status.success()) {
