@@ -62,6 +62,25 @@ pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String
             let _ = parsed.set_scheme("https");
             parsed.set_fragment(None);
         }
+        Platform::Twitter => {
+            if !matches!(
+                host.as_str(),
+                "x.com" | "twitter.com" | "mobile.x.com" | "mobile.twitter.com"
+            ) || parsed.port().is_some()
+            {
+                return Err("目前是 X (Twitter) 模式，請貼上 x.com 或 twitter.com 的貼文網址。".into());
+            }
+            let canonical_path = twitter_status_path(&parsed).ok_or(
+                "這個網址不是單篇 X 貼文。請貼上像 x.com/帳號/status/數字 的貼文連結。",
+            )?;
+            let _ = parsed.set_scheme("https");
+            parsed
+                .set_host(Some("x.com"))
+                .map_err(|_| "X 網址格式不正確。")?;
+            parsed.set_path(&canonical_path);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+        }
         Platform::Web => {
             if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
                 return Err("一般網頁模式只接受公開的 http 或 https 網址。".into());
@@ -103,6 +122,22 @@ fn instagram_post_path(url: &Url) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Drops suffixes such as `/photo/1`, so a link to one image still covers the whole post.
+fn twitter_status_path(url: &Url) -> Option<String> {
+    let segments: Vec<_> = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let (account, id) = match segments.as_slice() {
+        ["i", "web", "status", id, ..] => ("i/web", *id),
+        [account, "status", id, ..] => (*account, *id),
+        _ => return None,
+    };
+    id.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| format!("/{account}/status/{id}"))
 }
 
 pub fn patreon_post_id(url: &Url) -> Option<&str> {
@@ -365,6 +400,31 @@ mod tests {
                     .is_err(),
                 "{path}"
             );
+        }
+    }
+    #[test]
+    fn canonicalizes_twitter_post_urls() {
+        for (input, expected) in [
+            ("https://x.com/binabinai/status/2138649278939811987?EC=token&s=20", "/binabinai/status/2138649278939811987"),
+            ("https://x.com/callmeAm_T/status/2138801729307300065?Ob=_token&s=20", "/callmeAm_T/status/2138801729307300065"),
+            ("http://www.twitter.com/user/status/123/photo/2#top", "/user/status/123"),
+            ("https://mobile.twitter.com/user/status/123/video/1", "/user/status/123"),
+            ("https://x.com/i/status/123", "/i/status/123"),
+            ("https://x.com/i/web/status/123/", "/i/web/status/123"),
+        ] {
+            let url = validate_media_url(input, Platform::Twitter).unwrap();
+            assert_eq!(url.as_str(), format!("https://x.com{expected}"));
+        }
+    }
+    #[test]
+    fn rejects_twitter_urls_that_are_not_a_single_post() {
+        for input in [
+            "https://x.com/", "https://x.com/user", "https://x.com/user/media",
+            "https://x.com/user/status/", "https://x.com/user/status/abc",
+            "https://x.com:8443/user/status/123", "https://x.com.example.org/user/status/123",
+            "https://notx.com/user/status/123",
+        ] {
+            assert!(validate_media_url(input, Platform::Twitter).is_err(), "{input}");
         }
     }
     #[test]

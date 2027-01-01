@@ -1,6 +1,6 @@
 # Omni Fetch
 
-Omni Fetch 是一個 Windows 10/11 x64 桌面下載器，以 Rust、Tauri 2、React 與 TypeScript 製作。Instagram 由 gallery-dl 處理圖片、輪播與 Reels。YouTube、Patreon 和一般網頁使用 yt-dlp 處理媒體。
+Omni Fetch 是一個 Windows 10/11 x64 桌面下載器，以 Rust、Tauri 2、React 與 TypeScript 製作。Instagram 與 X (Twitter) 由 gallery-dl 處理圖片與影片。YouTube、Patreon 和一般網頁使用 yt-dlp 處理媒體。
 
 > 僅可下載你擁有、已獲授權或平台允許取得的內容。Omni Fetch 不繞過 DRM、付費牆或平台存取控制。
 
@@ -34,6 +34,7 @@ pnpm tauri build
 - 下載時顯示即時百分比、速度與剩餘時間；下載引擎尚未提供可量測進度時會顯示持續動畫。
 - 可選擇不登入、Chrome、Edge，或由瀏覽器擴充功能匯出的 Netscape `cookies.txt`。每個平台分開記住登入來源，切換平台時自動套用；0.2.3 及更早版本共用的設定會歸給 Instagram。
 - Instagram 接受單篇貼文、Reels 與分享連結（`/p/`、`/reel/`、`/tv/`、`/share/`，以及含帳號名稱的貼文網址）；不接受個人主頁。
+- X (Twitter) 接受 `x.com` 與 `twitter.com` 的單篇貼文網址（`/帳號/status/數字`），自動判斷圖片或影片。圖片下載原圖，影片直接下載最高畫質的 MP4。公開貼文不需登入；受保護或敏感內容可能需要設定 X 登入來源。
 - 含多個項目的貼文可在分析後勾選要下載的圖片或影片，預設全選。
 - 一般網頁模式接受影片頁面或直接的 `.m3u8`；若 CDN 驗證 Referer，可在「來源頁網址」填入實際播放影片的網頁。
 - 在 Patreon 或一般網頁模式貼上單篇 Patreon 影片貼文。能觀看完整版時優先下載完整版，只有公開預覽時可下載標有「預覽」的 MP4。會員影片使用設定中選擇的 Patreon 登入來源。

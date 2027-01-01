@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2, CircleAlert, Download, ExternalLink, FolderOpen, Image, Instagram, PlaySquare,
   Globe2, LoaderCircle, Music2, RefreshCw, RotateCcw, Settings2, ShieldCheck, Square,
-  Video, Youtube,
+  Twitter, Video, Youtube,
 } from "lucide-react";
 import { api } from "./api";
 import type {
@@ -27,6 +27,7 @@ const platformModes = {
   instagram: { label: "Instagram", icon: Instagram, placeholder: "貼上 Instagram 貼文或 Reels 網址…", description: "PHOTOS · CAROUSELS · REELS" },
   youtube: { label: "YouTube", icon: Youtube, placeholder: "貼上 YouTube 影片或 Shorts 網址…", description: "VIDEOS · SHORTS · MP3" },
   patreon: { label: "Patreon", icon: PlaySquare, placeholder: "貼上 Patreon 影片貼文網址…", description: "" },
+  twitter: { label: "X (Twitter)", icon: Twitter, placeholder: "貼上 X (Twitter) 貼文網址…", description: "PHOTOS · VIDEOS · GIFS" },
   web: { label: "一般網頁", icon: Globe2, placeholder: "貼上影片網頁或 .m3u8 網址…", description: "WEB VIDEO · HLS · M3U8" },
 } satisfies Record<Platform, { label: string; icon: typeof Instagram; placeholder: string; description: string }>;
 
@@ -62,6 +63,12 @@ function taskHasMeasuredProgress(task: DownloadTask) {
 
 function platformLabel(platform: MediaAnalysis["platform"]) {
   return platformModes[platform].label.toUpperCase();
+}
+
+function contentTypeLabel(items: MediaItem[]) {
+  const hasImage = items.some((item) => item.mediaType === "image");
+  const hasVideo = items.some((item) => item.mediaType === "video");
+  return hasImage && hasVideo ? "圖片與影片" : hasImage ? "圖片" : "影片";
 }
 
 function ItemThumbnail({ item }: { item: MediaItem }) {
@@ -150,8 +157,7 @@ export default function App() {
       setAnalysis(result);
       setSelectedItems(result.items.map((item) => item.index));
       setOutputFilename(result.platform === "web" ? result.title : "");
-      const defaultFormat: OutputFormat = result.platform === "instagram" ? "original" : "mp4";
-      setFormat(defaultFormat);
+      setFormat(result.supportedOutputs.includes("mp4") ? "mp4" : "original");
       setQuality(result.qualities.at(-1)?.height);
     } catch (error) { setMessage(errorText(error)); }
     finally { setBusy(false); }
@@ -286,7 +292,7 @@ export default function App() {
         {analysis && <section className="analysis card">
           {analysis.thumbnail ? <img src={analysis.thumbnail} alt="媒體縮圖" /> : <div className="thumb-placeholder"><Video /></div>}
           <div className="analysis-body">
-            <div className="platform">{platformLabel(analysis.platform)}{analysis.patreonVersion === "preview" && ` · 預覽${analysis.durationSeconds ? ` · ${Math.round(analysis.durationSeconds)} 秒` : ""}`}{analysis.isCarousel && ` · ${analysis.items.length} 個項目`}</div>
+            <div className="platform">{platformLabel(analysis.platform)}{analysis.platform === "twitter" && ` · ${contentTypeLabel(analysis.items)}`}{analysis.patreonVersion === "preview" && ` · 預覽${analysis.durationSeconds ? ` · ${Math.round(analysis.durationSeconds)} 秒` : ""}`}{analysis.isCarousel && ` · ${analysis.items.length} 個項目`}</div>
             <h2>{analysis.title}</h2>
             {analysis.uploader && <p>{analysis.uploader}</p>}
             <div className="options">
@@ -353,7 +359,7 @@ export default function App() {
           <small>只保存檔案路徑，不複製或顯示 Cookie 內容。登出該網站後 Cookie 可能失效。</small>
         </label>}
         <label>預設儲存位置<button className="folder-picker" onClick={() => void chooseDirectory()}><FolderOpen size={17} /><span>{settings.outputDirectory || "選擇資料夾"}</span></button></label>
-        <div className="engine-box"><div><b>yt-dlp（YouTube）</b><span>{engine?.ytDlpVersion || "偵測中…"}</span></div><div><b>gallery-dl（Instagram）</b><span>{engine?.galleryDlVersion || "偵測中…"}</span></div><div><b>FFmpeg</b><span>{engine?.ffmpegVersion || "偵測中…"}</span></div><button disabled={updating} onClick={() => void updateEngine()}>{updating ? <LoaderCircle className="spin" /> : <RefreshCw />}檢查 YouTube 引擎更新</button></div>
+        <div className="engine-box"><div><b>yt-dlp（YouTube）</b><span>{engine?.ytDlpVersion || "偵測中…"}</span></div><div><b>gallery-dl（Instagram／X）</b><span>{engine?.galleryDlVersion || "偵測中…"}</span></div><div><b>FFmpeg</b><span>{engine?.ffmpegVersion || "偵測中…"}</span></div><button disabled={updating} onClick={() => void updateEngine()}>{updating ? <LoaderCircle className="spin" /> : <RefreshCw />}檢查 YouTube 引擎更新</button></div>
         <button className="primary full" onClick={() => setShowSettings(false)}>完成</button>
       </aside></div>}
 

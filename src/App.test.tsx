@@ -6,6 +6,7 @@ const { analyze, enqueue } = vi.hoisted(() => ({ analyze: vi.fn(), enqueue: vi.f
 const logins = vi.hoisted(() => ({
   instagram: { browserSource: "cookiesFile", cookieFilePath: "C:\\ig_cookies.txt" },
   patreon: { browserSource: "cookiesFile", cookieFilePath: "C:\\patreon_cookies.txt" },
+  twitter: { browserSource: "cookiesFile", cookieFilePath: "C:\\x_cookies.txt" },
 }));
 
 vi.mock("./api", () => ({ api: {
@@ -186,6 +187,34 @@ describe("App", () => {
     await waitFor(() => expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
       url: post, platform: "patreon", patreonVersion: "preview", outputFormat: "mp4",
     })));
+  });
+
+  it.each([
+    [["video"], "影片"], [["image", "image"], "圖片"], [["image", "video"], "圖片與影片"],
+  ])("detects the content of an X post and downloads the original files (%j)", async (types, label) => {
+    const post = "https://x.com/creator/status/123";
+    analyze.mockResolvedValue({
+      ...media, url: post, platform: "twitter", title: "X post", isCarousel: types.length > 1, qualities: [],
+      supportedOutputs: ["original"],
+      items: types.map((mediaType, position) => ({ index: position + 1, id: "123", title: "X post", mediaType })),
+    });
+    enqueue.mockResolvedValue({
+      id: "task-x", request: { outputFormat: "original" }, title: "X post", platform: "twitter",
+      status: "queued", percent: 0, outputs: [],
+    });
+    render(<App />);
+    await act(async () => undefined);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "X (Twitter)" })); });
+    fireEvent.change(screen.getByLabelText("媒體網址"), { target: { value: `${post}?s=20` } });
+    fireEvent.click(screen.getByRole("button", { name: /分析連結/ }));
+    expect(await screen.findByText(new RegExp(`^X \\(TWITTER\\) · ${label}( · \\d 個項目)?$`))).toBeInTheDocument();
+    expect(screen.queryByText("影片畫質")).not.toBeInTheDocument();
+    expect(analyze).toHaveBeenCalledWith(expect.objectContaining({ platform: "twitter", ...logins.twitter }));
+    fireEvent.click(screen.getByRole("button", { name: /加入下載佇列/ }));
+    await waitFor(() => expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      url: post, platform: "twitter", outputFormat: "original", qualityHeight: undefined, ...logins.twitter,
+    })));
+    await act(async () => undefined);
   });
 
   it("passes the source page through analysis and download", async () => {

@@ -7,7 +7,15 @@ pub enum Platform {
     Youtube,
     Instagram,
     Patreon,
+    Twitter,
     Web,
+}
+
+impl Platform {
+    /// Platforms handled by gallery-dl; the others use yt-dlp.
+    pub fn uses_gallery(self) -> bool {
+        matches!(self, Self::Instagram | Self::Twitter)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

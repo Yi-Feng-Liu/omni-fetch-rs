@@ -147,8 +147,8 @@ pub async fn enqueue(
             .ok_or("請先選擇 cookies.txt 檔案。")?;
         request.cookie_file_path = Some(validate_cookie_file(path)?.to_string_lossy().to_string());
     }
-    if platform == Platform::Instagram && request.output_format != OutputFormat::Original {
-        return Err("Instagram 內容第一版僅支援原始格式。".into());
+    if platform.uses_gallery() && request.output_format != OutputFormat::Original {
+        return Err("Instagram 與 X 內容僅支援原始格式。".into());
     }
     if let Some(height) = request.quality_height {
         if !(144..=4320).contains(&height) {
@@ -336,7 +336,7 @@ async fn prepare_download(
     request: &DownloadRequest,
     url: &Url,
 ) -> Result<(Command, Vec<String>), String> {
-    if request.platform == Platform::Instagram {
+    if request.platform.uses_gallery() {
         let command = tools::gallery_command(
             app, request.browser_source, request.cookie_file_path.as_deref(),
         )?;
@@ -450,7 +450,7 @@ async fn run_job(app: &AppHandle, state: &AppState, job: Job) {
                             .or(job.request.item_count).unwrap_or(1).max(1);
                         publish(app, state, &job.id, |task| {
                             if !task.outputs.contains(&path) { task.outputs.push(path); }
-                            if platform == Platform::Instagram {
+                            if platform.uses_gallery() {
                                 task.percent = (task.outputs.len() as f64 / expected as f64 * 100.0).min(99.0);
                             }
                         }).await;
@@ -629,6 +629,52 @@ mod tests {
         state.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::Failed;
         let retried = retry(&state, &task.id).await.unwrap();
         assert_eq!(retried.request.selected_items, Some(vec![2, 5]));
+    }
+
+    #[tokio::test]
+    async fn twitter_downloads_only_accept_the_original_format() {
+        let (state, mut receiver) = create();
+        let mut value = request(OutputFormat::Mp4);
+        value.url = "https://x.com/user/status/123?s=20".into();
+        value.platform = Platform::Twitter;
+        assert!(enqueue(&state, value.clone()).await.is_err());
+        value.output_format = OutputFormat::Original;
+        enqueue(&state, value).await.unwrap();
+        let job = receiver.recv().await.unwrap();
+        assert_eq!(job.request.url, "https://x.com/user/status/123");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network access and prepared sidecars"]
+    async fn downloads_live_twitter_posts() {
+        let binaries = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        for (link, selected, extension, count) in [
+            ("https://x.com/binabinai/status/2138649278939811987", None, "mp4", 1),
+            ("https://x.com/callmeAm_T/status/2138801729307300065", None, "jpg", 3),
+            ("https://x.com/callmeAm_T/status/2138801729307300065", Some(vec![1, 3]), "jpg", 2),
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let mut value = request(OutputFormat::Original);
+            value.platform = Platform::Twitter;
+            value.url = link.into();
+            value.selected_items = selected;
+            value.output_directory = output.path().display().to_string();
+            let result = Command::new(binaries.join("gallery-dl.exe"))
+                .args(gallery_download_args(&value).unwrap())
+                .output().await.unwrap();
+            assert!(result.status.success(), "gallery-dl exited with {}", result.status);
+            let reported = String::from_utf8_lossy(&result.stdout).lines().filter_map(parse_output).count();
+            assert_eq!(reported, count);
+            let files: Vec<_> = std::fs::read_dir(output.path()).unwrap().map(|file| file.unwrap().path()).collect();
+            assert_eq!(files.len(), count);
+            assert!(files.iter().all(|file| file.extension().is_some_and(|value| value == extension)));
+            if extension == "mp4" {
+                let probe = Command::new(binaries.join("ffprobe.exe"))
+                    .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+                    .arg(&files[0]).output().await.unwrap();
+                assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "1280,720");
+            }
+        }
     }
 
     #[test]

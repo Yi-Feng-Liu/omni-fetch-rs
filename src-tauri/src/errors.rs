@@ -59,6 +59,29 @@ pub fn friendly_error_for_request(
         }
         return "無法讀取 Patreon 影片。請確認網路連線，或更新下載引擎後再試。".into();
     }
+    if platform == Platform::Twitter {
+        let mentions = |reasons: &[&str]| reasons.iter().any(|reason| text.contains(reason));
+        // Post IDs can contain any digits, so status codes only count with their reason text.
+        if mentions(&["rate limit", "too many requests"]) {
+            return "X 暫時限制了存取次數，請稍候幾分鐘再試，或在設定中選擇登入來源。".into();
+        }
+        let cookie_file_problem = text.contains("cookie")
+            && mentions(&["decrypt", "could not copy", "permission", "invalid", "failed to load", "does not look like"]);
+        if !cookie_file_problem {
+            if mentions(&[
+                "authrequired", "authenticationerror", "authorizationerror", "authenticated cookies",
+                "401 unauthorized", "403 forbidden", "login", "log in", "protected", "nsfw", "age-restricted",
+            ]) {
+                return "這則 X 貼文需要登入才能觀看，或目前帳號沒有權限。請在設定中選擇已登入 X 的登入來源。"
+                    .into();
+            }
+            if mentions(&["keyerror", "notfounderror", "not found", "unavailable", "suspended", "deleted"])
+                && !text.contains("ffmpeg")
+            {
+                return "無法讀取這則 X 貼文。它可能已刪除、不存在或需要登入。".into();
+            }
+        }
+    }
     if platform == Platform::Web
         && (text.contains("403")
             || text.contains("forbidden")
@@ -161,6 +184,16 @@ mod tests {
             true,
         );
         assert!(!denied.contains("secret"));
+    }
+    #[test]
+    fn explains_twitter_failures_without_naming_instagram() {
+        let explain = |text| friendly_error_for_request(text, Platform::Twitter, false);
+        assert!(explain("AuthorizationError: NSFW Tweet").contains("X 貼文需要登入"));
+        assert!(explain("AuthenticationError: 401 Unauthorized").contains("X 貼文需要登入"));
+        assert!(explain("NotFoundError: Requested tweet could not be found").contains("無法讀取"));
+        assert!(!explain("timed out: https://x.com/user/status/4294034011").contains("登入"));
+        assert!(explain("429 Too Many Requests").contains("稍候"));
+        assert!(explain("could not copy Chrome cookie database").contains("Cookie"));
     }
     #[test]
     fn maps_cookie_failure() {

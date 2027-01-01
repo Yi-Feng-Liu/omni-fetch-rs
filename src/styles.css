@@ -13,7 +13,7 @@ header { height: 76px; padding: 0 42px; border-bottom: 1px solid #ffffff0d; disp
 .icon-button, .task-actions button { border: 1px solid #ffffff14; background: #ffffff08; border-radius: 10px; padding: 9px; display: grid; place-items: center; }
 main { width: min(1040px, calc(100% - 64px)); margin: 0 auto; padding-bottom: 70px; }
 .hero { text-align: center; padding: 78px 0 46px; }
-.mode-switch { width: max-content; margin: 0 auto 18px; padding: 4px; display: flex; gap: 3px; border: 1px solid #ffffff16; border-radius: 12px; background: #17181d; }
+.mode-switch { width: max-content; max-width: 100%; flex-wrap: wrap; justify-content: center; margin: 0 auto 18px; padding: 4px; display: flex; gap: 3px; border: 1px solid #ffffff16; border-radius: 12px; background: #17181d; }
 .mode-switch button { padding: 9px 15px; border: 0; border-radius: 8px; background: transparent; color: #80828a; display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 13px; }
 .mode-switch button.active { color: #11130b; background: #e8ff47; }
 .eyebrow { color: #d4e752; margin-bottom: 14px; }

@@ -1,5 +1,5 @@
 use crate::{
-    errors::{friendly_error, friendly_error_for_request},
+    errors::friendly_error_for_request,
     models::{
         AnalyzeRequest, BrowserSource, MediaAnalysis, MediaItem, OutputFormat, Platform, QualityOption,
     },
@@ -16,8 +16,8 @@ use tokio::time::{timeout, Duration};
 pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAnalysis, String> {
     let parsed = validate_media_url(&request.url, request.platform)?;
     let platform = platform_for_url(request.platform, &parsed);
-    if platform == Platform::Instagram {
-        return analyze_instagram(app, request, parsed.to_string()).await;
+    if platform.uses_gallery() {
+        return analyze_gallery(app, platform, request, parsed.to_string()).await;
     }
     if platform == Platform::Patreon {
         let post = validate_media_url(&request.url, platform)?;
@@ -94,8 +94,9 @@ pub(crate) async fn probe_video(
     Ok(json)
 }
 
-async fn analyze_instagram(
+async fn analyze_gallery(
     app: &AppHandle,
+    platform: Platform,
     request: AnalyzeRequest,
     url: String,
 ) -> Result<MediaAnalysis, String> {
@@ -114,14 +115,47 @@ async fn analyze_instagram(
     ]);
     let output = timeout(Duration::from_secs(90), command.output())
         .await
-        .map_err(|_| "Instagram 分析逾時，請確認網路連線後重試。")?
-        .map_err(|_| "找不到 Instagram 圖片引擎，請重新安裝 Omni Fetch。")?;
+        .map_err(|_| "分析逾時，請確認網路連線後重試。")?
+        .map_err(|_| "找不到圖片下載引擎，請重新安裝 Omni Fetch。")?;
     if !output.status.success() {
-        return Err(friendly_error(&String::from_utf8_lossy(&output.stderr)));
+        return Err(friendly_error_for_request(
+            &String::from_utf8_lossy(&output.stderr),
+            platform,
+            false,
+        ));
     }
     let json: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|_| "Instagram 引擎回傳了無法辨識的媒體資訊。")?;
-    from_gallery_json(url, &json)
+        .map_err(|_| "圖片下載引擎回傳了無法辨識的媒體資訊。")?;
+    from_gallery_json(url, platform, &json)
+}
+
+fn gallery_title(value: &Value, platform: Platform) -> Option<String> {
+    match platform {
+        Platform::Twitter => gallery_string(value, &["content"]),
+        _ => gallery_string(value, &["description", "caption", "title"]),
+    }
+}
+
+fn gallery_uploader(value: &Value, platform: Platform) -> Option<String> {
+    match platform {
+        Platform::Twitter => value
+            .get("author")
+            .and_then(|author| gallery_string(author, &["nick", "name"])),
+        _ => gallery_string(value, &["username", "owner_username", "user"]),
+    }
+}
+
+fn gallery_item_id(value: &Value, platform: Platform) -> Option<String> {
+    match platform {
+        Platform::Twitter => value
+            .get("tweet_id")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string()),
+        _ => gallery_string(
+            value,
+            &["post_shortcode", "shortcode", "post_id", "media_id", "id"],
+        ),
+    }
 }
 
 fn gallery_string(value: &Value, keys: &[&str]) -> Option<String> {
@@ -136,8 +170,16 @@ fn extension_from_url(url: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String> {
-    let records = json.as_array().ok_or("Instagram 引擎回傳格式不正確。")?;
+fn from_gallery_json(
+    url: String,
+    platform: Platform,
+    json: &Value,
+) -> Result<MediaAnalysis, String> {
+    let (name, slug) = match platform {
+        Platform::Twitter => ("X", "twitter"),
+        _ => ("Instagram", "instagram"),
+    };
+    let records = json.as_array().ok_or("圖片下載引擎回傳格式不正確。")?;
     let mut gallery_metadata: Option<&Value> = None;
     let mut items = Vec::new();
     let mut engine_error = None;
@@ -148,8 +190,17 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
         let metadata = record.get(2).or_else(|| record.get(1));
         match kind {
             -1 => {
-                engine_error =
-                    metadata.and_then(|value| gallery_string(value, &["message", "error"]));
+                engine_error = metadata.and_then(|value| match platform {
+                    // The message alone can be as vague as "'result'".
+                    Platform::Twitter => Some(
+                        ["error", "message"]
+                            .iter()
+                            .filter_map(|key| string(value, key))
+                            .collect::<Vec<_>>()
+                            .join(": "),
+                    ),
+                    _ => gallery_string(value, &["message", "error"]),
+                });
             }
             2 => gallery_metadata = metadata,
             3 => {
@@ -166,13 +217,10 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
                     } else {
                         "image"
                     };
-                let id = gallery_string(
-                    metadata,
-                    &["post_shortcode", "shortcode", "post_id", "media_id", "id"],
-                )
-                .unwrap_or_else(|| format!("instagram-{index}"));
-                let title = gallery_string(metadata, &["description", "caption", "title"])
-                    .unwrap_or_else(|| format!("Instagram 媒體 {index}"));
+                let id = gallery_item_id(metadata, platform)
+                    .unwrap_or_else(|| format!("{slug}-{index}"));
+                let title = gallery_title(metadata, platform)
+                    .unwrap_or_else(|| format!("{name} 媒體 {index}"));
                 let thumbnail = if media_type == "image" {
                     Some(media_url.to_string())
                 } else {
@@ -193,18 +241,18 @@ fn from_gallery_json(url: String, json: &Value) -> Result<MediaAnalysis, String>
 
     if items.is_empty() {
         return Err(engine_error
-            .map(|message| friendly_error(&message))
-            .unwrap_or_else(|| "這個 Instagram 網址沒有可下載的圖片或影片。".into()));
+            .map(|message| friendly_error_for_request(&message, platform, false))
+            .unwrap_or_else(|| format!("這個 {name} 網址沒有可下載的圖片或影片。")));
     }
     let metadata = gallery_metadata.unwrap_or(json);
-    let title = gallery_string(metadata, &["description", "caption", "title"])
+    let title = gallery_title(metadata, platform)
         .or_else(|| items.first().map(|item| item.title.clone()))
-        .unwrap_or_else(|| "Instagram 貼文".into());
-    let uploader = gallery_string(metadata, &["username", "owner_username", "user"]);
+        .unwrap_or_else(|| format!("{name} 貼文"));
+    let uploader = gallery_uploader(metadata, platform);
     let thumbnail = items.first().and_then(|item| item.thumbnail.clone());
     Ok(MediaAnalysis {
         url,
-        platform: Platform::Instagram,
+        platform,
         patreon_version: None,
         title,
         thumbnail,
@@ -334,7 +382,7 @@ fn from_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnaly
             Platform::Youtube | Platform::Web => {
                 vec![OutputFormat::Mp4, OutputFormat::Mp3, OutputFormat::Original]
             }
-            Platform::Instagram => vec![OutputFormat::Original],
+            Platform::Instagram | Platform::Twitter => vec![OutputFormat::Original],
         },
     })
 }
@@ -397,7 +445,7 @@ mod tests {
             [3, "https://cdn.example/one.jpg", {"extension":"jpg","post_id":"1"}],
             [3, "https://cdn.example/two.mp4", {"extension":"mp4","post_id":"2","thumbnail":"https://cdn.example/two.jpg"}]
         ]);
-        let result = from_gallery_json("https://instagram.com/p/demo/".into(), &json).unwrap();
+        let result = from_gallery_json("https://instagram.com/p/demo/".into(), Platform::Instagram, &json).unwrap();
         assert!(result.is_carousel);
         assert_eq!(result.items[0].media_type, "image");
         assert_eq!(result.items[1].media_type, "video");
@@ -406,10 +454,41 @@ mod tests {
     }
 
     #[test]
+    fn maps_twitter_images_and_videos() {
+        let author = serde_json::json!({"name":"creator","nick":"Creator Name"});
+        let json = serde_json::json!([
+            [2, {"content":"Demo post","author":author,"tweet_id":2138801729307300065u64}],
+            [3, "https://pbs.twimg.com/media/abc?format=jpg&name=orig", {"extension":"jpg","content":"Demo post","description":"alt text","tweet_id":2138801729307300065u64}],
+            [3, "https://video.twimg.com/vid/1280x720/a.mp4?tag=29", {"extension":"mp4","duration":9.259,"tweet_id":2138801729307300065u64}]
+        ]);
+        let result = from_gallery_json("https://x.com/creator/status/1".into(), Platform::Twitter, &json).unwrap();
+        assert_eq!(result.platform, Platform::Twitter);
+        assert_eq!(result.title, "Demo post");
+        assert_eq!(result.uploader.as_deref(), Some("Creator Name"));
+        assert_eq!(result.supported_outputs, [OutputFormat::Original]);
+        assert_eq!(result.items[0].media_type, "image");
+        assert_eq!(result.items[0].title, "Demo post");
+        assert_eq!(result.items[0].id, "2138801729307300065");
+        assert_eq!(result.items[1].media_type, "video");
+        assert_eq!(result.items[1].duration_seconds, Some(9.259));
+        assert_eq!(result.items[1].title, "X 媒體 2");
+    }
+
+    #[test]
+    fn explains_twitter_posts_without_media() {
+        let analyze = |json| {
+            from_gallery_json("https://x.com/jack/status/20".into(), Platform::Twitter, &json).unwrap_err()
+        };
+        assert!(analyze(serde_json::json!([[2, {"content":"text only"}]])).contains("沒有可下載"));
+        assert!(analyze(serde_json::json!([[-1, {"error":"KeyError","message":"'result'"}]])).contains("無法讀取"));
+        assert!(analyze(serde_json::json!([[-1, {"error":"AuthRequired","message":"authenticated cookies needed"}]])).contains("登入"));
+    }
+
+    #[test]
     fn maps_gallery_login_errors() {
         let json = serde_json::json!([[-1, {"error":"AbortExtraction","message":"HTTP redirect to login page"}]]);
         assert!(
-            from_gallery_json("https://instagram.com/p/demo/".into(), &json)
+            from_gallery_json("https://instagram.com/p/demo/".into(), Platform::Instagram, &json)
                 .unwrap_err()
                 .contains("登入")
         );

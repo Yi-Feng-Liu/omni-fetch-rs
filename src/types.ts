@@ -1,4 +1,4 @@
-export type Platform = "youtube" | "instagram" | "patreon" | "web";
+export type Platform = "youtube" | "instagram" | "patreon" | "twitter" | "web";
 export type PatreonVersion = "full" | "preview";
 export type BrowserSource = "none" | "chrome" | "edge" | "cookiesFile";
 export type OutputFormat = "mp4" | "mp3" | "original";
