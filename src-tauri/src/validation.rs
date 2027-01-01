@@ -2,13 +2,12 @@ use crate::models::Platform;
 use std::{
     fs,
     io::Read,
-    net::IpAddr,
     path::{Path, PathBuf},
 };
 use url::Url;
 
 pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String> {
-    let mut parsed =
+    let parsed =
         Url::parse(input.trim()).map_err(|_| "網址格式不正確。請貼上完整的 https:// 網址。")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("僅支援 http 或 https 網址。".into());
@@ -16,169 +15,7 @@ pub fn validate_media_url(input: &str, platform: Platform) -> Result<Url, String
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("網址不可包含帳號或密碼。".into());
     }
-    let host = parsed
-        .host_str()
-        .unwrap_or_default()
-        .trim_start_matches("www.")
-        .to_ascii_lowercase();
-    let path = parsed.path().to_ascii_lowercase();
-    match platform {
-        Platform::Youtube => {
-            if !matches!(
-                host.as_str(),
-                "youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
-            ) {
-                return Err("目前是 YouTube 模式，請貼上 YouTube 影片或 Shorts 網址。".into());
-            }
-            if path.starts_with("/playlist") {
-                return Err("第一版不支援 YouTube 播放清單。".into());
-            }
-            if path.starts_with("/live/") {
-                return Err("第一版不支援直播下載。".into());
-            }
-        }
-        Platform::Instagram => {
-            if !matches!(host.as_str(), "instagram.com" | "m.instagram.com") {
-                return Err("目前是 Instagram 模式，請貼上 Instagram 貼文或 Reels 網址。".into());
-            }
-            if path.starts_with("/stories/") {
-                return Err("第一版不支援 Instagram Stories。".into());
-            }
-            let canonical_path = instagram_post_path(&parsed).ok_or(
-                "這個網址不是單篇 Instagram 貼文（與登入或 Cookie 無關）。請貼上貼文、Reels 或分享連結，例如 instagram.com/p/…、/reel/… 或 /share/…。",
-            )?;
-            let _ = parsed.set_scheme("https");
-            parsed
-                .set_host(Some("www.instagram.com"))
-                .map_err(|_| "Instagram 網址格式不正確。")?;
-            parsed.set_path(&canonical_path);
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-        }
-        Platform::Patreon => {
-            if patreon_post_id(&parsed).is_none() {
-                return Err("請貼上單篇 Patreon 影片貼文的網址。".into());
-            }
-            let _ = parsed.set_scheme("https");
-            parsed.set_fragment(None);
-        }
-        Platform::Twitter => {
-            if !matches!(
-                host.as_str(),
-                "x.com" | "twitter.com" | "mobile.x.com" | "mobile.twitter.com"
-            ) || parsed.port().is_some()
-            {
-                return Err("目前是 X (Twitter) 模式，請貼上 x.com 或 twitter.com 的貼文網址。".into());
-            }
-            let canonical_path = twitter_status_path(&parsed).ok_or(
-                "這個網址不是單篇 X 貼文。請貼上像 x.com/帳號/status/數字 的貼文連結。",
-            )?;
-            let _ = parsed.set_scheme("https");
-            parsed
-                .set_host(Some("x.com"))
-                .map_err(|_| "X 網址格式不正確。")?;
-            parsed.set_path(&canonical_path);
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-        }
-        Platform::Web => {
-            if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
-                return Err("一般網頁模式只接受公開的 http 或 https 網址。".into());
-            }
-            if host.parse::<IpAddr>().is_ok_and(is_private_address) {
-                return Err("一般網頁模式不接受本機或私人網路位址。".into());
-            }
-            if path.ends_with(".ts") {
-                return Err("這是單一影片片段；請改貼影片網頁或 .m3u8 播放清單網址。".into());
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-/// Share codes differ from post shortcodes, so `/share/` paths are kept for gallery-dl to resolve.
-fn instagram_post_path(url: &Url) -> Option<String> {
-    let is_kind = |segment: &str| {
-        ["p", "reel", "reels", "tv"]
-            .iter()
-            .any(|kind| segment.eq_ignore_ascii_case(kind))
-    };
-    let segments: Vec<_> = url
-        .path_segments()?
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    match segments.as_slice() {
-        [kind, code, ..] if is_kind(kind) => {
-            Some(format!("/{}/{code}/", kind.to_ascii_lowercase()))
-        }
-        [share, kind, code, ..] if share.eq_ignore_ascii_case("share") && is_kind(kind) => {
-            Some(format!("/share/{}/{code}/", kind.to_ascii_lowercase()))
-        }
-        [share, code] if share.eq_ignore_ascii_case("share") && !is_kind(code) => {
-            Some(format!("/share/{code}/"))
-        }
-        [_account, kind, code, ..] if is_kind(kind) => {
-            Some(format!("/{}/{code}/", kind.to_ascii_lowercase()))
-        }
-        _ => None,
-    }
-}
-
-/// Drops suffixes such as `/photo/1`, so a link to one image still covers the whole post.
-fn twitter_status_path(url: &Url) -> Option<String> {
-    let segments: Vec<_> = url
-        .path_segments()?
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    let (account, id) = match segments.as_slice() {
-        ["i", "web", "status", id, ..] => ("i/web", *id),
-        [account, "status", id, ..] => (*account, *id),
-        _ => return None,
-    };
-    id.bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| format!("/{account}/status/{id}"))
-}
-
-pub fn patreon_post_id(url: &Url) -> Option<&str> {
-    if !matches!(url.host_str(), Some("patreon.com" | "www.patreon.com")) || url.port().is_some() {
-        return None;
-    }
-    let segments: Vec<_> = url.path().strip_prefix('/')?.trim_end_matches('/').split('/').collect();
-    let slug = match segments.as_slice() {
-        ["posts", slug] => *slug,
-        [creator, "posts", slug] if !creator.is_empty() => *slug,
-        _ => return None,
-    };
-    if !slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
-        return None;
-    }
-    let id = slug.rsplit('-').next()?;
-    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
-}
-
-pub fn platform_for_url(platform: Platform, url: &Url) -> Platform {
-    if platform == Platform::Web && patreon_post_id(url).is_some() {
-        Platform::Patreon
-    } else {
-        platform
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn detects_only_patreon_post_urls_in_web_mode() {
-    for link in ["https://www.patreon.com/creator/posts/some-title-123?foo=1", "https://patreon.com/posts/123/"] {
-        let url = validate_media_url(link, Platform::Patreon).unwrap();
-        assert_eq!(patreon_post_id(&url), Some("123"));
-        assert_eq!(platform_for_url(Platform::Web, &url), Platform::Patreon);
-        assert_eq!(platform_for_url(Platform::Instagram, &url), Platform::Instagram);
-    }
-    for link in ["https://www.patreon.com/creator/posts", "https://patreon.com/posts/trailer", "https://patreon.com.other.test/posts/123", "https://www.patreon.com/posts/123/edit"] {
-        assert!(validate_media_url(link, Platform::Patreon).is_err());
-        let url = Url::parse(link).unwrap();
-        assert_eq!(platform_for_url(Platform::Web, &url), Platform::Web);
-    }
+    platform.adapter().canonicalize(parsed)
 }
 
 pub fn validate_source_page_url(input: Option<&str>) -> Result<Option<String>, String> {
@@ -188,62 +25,6 @@ pub fn validate_source_page_url(input: Option<&str>) -> Result<Option<String>, S
     let parsed = validate_media_url(input, Platform::Web)
         .map_err(|_| "來源頁網址格式不正確，請貼上完整的公開 http 或 https 網址。")?;
     Ok(Some(parsed.to_string()))
-}
-
-pub fn resolve_web_media_url(
-    media_url: Url,
-    source_page_url: Option<String>,
-) -> Result<(Url, Option<String>), String> {
-    let host = media_url
-        .host_str()
-        .unwrap_or_default()
-        .trim_start_matches("www.")
-        .to_ascii_lowercase();
-
-    if host == "18porn.cc" {
-        if let Some(id) = media_url
-            .path()
-            .strip_prefix("/video/")
-            .and_then(|path| path.strip_suffix(".html"))
-            .filter(|id| !id.is_empty() && id.chars().all(|character| character.is_ascii_digit()))
-        {
-            let manifest = Url::parse(&format!("https://cdn.18porn.cc/videos/{id}/{id}.m3u8"))
-                .map_err(|_| "無法建立影片播放清單網址。")?;
-            let referer = source_page_url.or_else(|| Some(media_url.to_string()));
-            return Ok((manifest, referer));
-        }
-    }
-
-    if host == "cdn.18porn.cc" {
-        let segments: Vec<_> = media_url.path_segments().into_iter().flatten().collect();
-        if let ["videos", id, filename] = segments.as_slice() {
-            let expected = format!("{id}.m3u8");
-            if !id.is_empty()
-                && id.chars().all(|character| character.is_ascii_digit())
-                && filename.eq_ignore_ascii_case(&expected)
-            {
-                let referer =
-                    source_page_url.or_else(|| Some(format!("https://18porn.cc/video/{id}.html")));
-                return Ok((media_url, referer));
-            }
-        }
-    }
-
-    Ok((media_url, source_page_url))
-}
-
-fn is_private_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-        }
-    }
 }
 
 pub fn validate_output_directory(input: &str) -> Result<PathBuf, String> {
@@ -351,6 +132,22 @@ pub fn validate_output_filename(input: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platforms::{patreon, platform_for_url, web::resolve_media_url};
+
+    #[test]
+    fn detects_only_patreon_post_urls_in_web_mode() {
+        for link in ["https://www.patreon.com/creator/posts/some-title-123?foo=1", "https://patreon.com/posts/123/"] {
+            let url = validate_media_url(link, Platform::Patreon).unwrap();
+            assert_eq!(patreon::post_id(&url), Some("123"));
+            assert_eq!(platform_for_url(Platform::Web, &url), Platform::Patreon);
+            assert_eq!(platform_for_url(Platform::Instagram, &url), Platform::Instagram);
+        }
+        for link in ["https://www.patreon.com/creator/posts", "https://patreon.com/posts/trailer", "https://patreon.com.other.test/posts/123", "https://www.patreon.com/posts/123/edit"] {
+            assert!(validate_media_url(link, Platform::Patreon).is_err());
+            let url = Url::parse(link).unwrap();
+            assert_eq!(platform_for_url(Platform::Web, &url), Platform::Web);
+        }
+    }
 
     #[test]
     fn accepts_supported_urls() {
@@ -456,7 +253,7 @@ mod tests {
     #[test]
     fn resolves_known_web_page_and_manifest_patterns() {
         let page = validate_media_url("https://18porn.cc/video/1953.html", Platform::Web).unwrap();
-        let (manifest, referer) = resolve_web_media_url(page, None).unwrap();
+        let (manifest, referer) = resolve_media_url(page, None);
         assert_eq!(
             manifest.as_str(),
             "https://cdn.18porn.cc/videos/1953/1953.m3u8"
@@ -469,7 +266,7 @@ mod tests {
         let direct =
             validate_media_url("https://cdn.18porn.cc/videos/5378/5378.m3u8", Platform::Web)
                 .unwrap();
-        let (manifest, referer) = resolve_web_media_url(direct, None).unwrap();
+        let (manifest, referer) = resolve_media_url(direct, None);
         assert_eq!(
             manifest.as_str(),
             "https://cdn.18porn.cc/videos/5378/5378.m3u8"
@@ -483,7 +280,7 @@ mod tests {
     #[test]
     fn leaves_unknown_web_urls_unchanged() {
         let page = validate_media_url("https://example.com/watch/123", Platform::Web).unwrap();
-        let (resolved, referer) = resolve_web_media_url(page.clone(), None).unwrap();
+        let (resolved, referer) = resolve_media_url(page.clone(), None);
         assert_eq!(resolved, page);
         assert_eq!(referer, None);
     }

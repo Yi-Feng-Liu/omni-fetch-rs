@@ -1,12 +1,11 @@
 use crate::{
     errors::friendly_error_for_request,
     models::{
-        AnalyzeRequest, BrowserSource, MediaAnalysis, MediaItem, OutputFormat, Platform, QualityOption,
+        AnalyzeRequest, BrowserSource, MediaAnalysis, MediaItem, Platform, QualityOption,
     },
-    patreon, tools,
-    validation::{
-        platform_for_url, resolve_web_media_url, validate_media_url, validate_source_page_url,
-    },
+    platforms::{first_text, patreon, platform_for_url, text, web, GalleryFields},
+    tools,
+    validation::{validate_media_url, validate_source_page_url},
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -16,8 +15,8 @@ use tokio::time::{timeout, Duration};
 pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAnalysis, String> {
     let parsed = validate_media_url(&request.url, request.platform)?;
     let platform = platform_for_url(request.platform, &parsed);
-    if platform.uses_gallery() {
-        return analyze_gallery(app, platform, request, parsed.to_string()).await;
+    if let Some(fields) = platform.adapter().gallery() {
+        return analyze_gallery(app, platform, fields, request, parsed.to_string()).await;
     }
     if platform == Platform::Patreon {
         let post = validate_media_url(&request.url, platform)?;
@@ -28,7 +27,7 @@ pub async fn analyze(app: &AppHandle, request: AnalyzeRequest) -> Result<MediaAn
     }
     let (media_url, source_page_url) = if platform == Platform::Web {
         let source_page_url = validate_source_page_url(request.source_page_url.as_deref())?;
-        resolve_web_media_url(parsed, source_page_url)?
+        web::resolve_media_url(parsed, source_page_url)
     } else {
         (parsed, None)
     };
@@ -80,23 +79,28 @@ pub(crate) async fn probe_video(
     {
         return Err("此影片受到 DRM 保護，Omni Fetch 不支援下載或繞過保護。".into());
     }
-    if json
+    if is_live(&json) {
+        return Err("第一版不支援直播下載。".into());
+    }
+    Ok(json)
+}
+
+/// Recordings of ended streams (`was_live`) are ordinary videos.
+fn is_live(json: &Value) -> bool {
+    json
         .get("is_live")
         .and_then(Value::as_bool)
         .unwrap_or(false)
         || json
             .get("live_status")
             .and_then(Value::as_str)
-            .is_some_and(|s| s != "not_live")
-    {
-        return Err("第一版不支援直播下載。".into());
-    }
-    Ok(json)
+            .is_some_and(|status| matches!(status, "is_live" | "is_upcoming" | "post_live"))
 }
 
 async fn analyze_gallery(
     app: &AppHandle,
     platform: Platform,
+    fields: &GalleryFields,
     request: AnalyzeRequest,
     url: String,
 ) -> Result<MediaAnalysis, String> {
@@ -126,40 +130,7 @@ async fn analyze_gallery(
     }
     let json: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "圖片下載引擎回傳了無法辨識的媒體資訊。")?;
-    from_gallery_json(url, platform, &json)
-}
-
-fn gallery_title(value: &Value, platform: Platform) -> Option<String> {
-    match platform {
-        Platform::Twitter => gallery_string(value, &["content"]),
-        _ => gallery_string(value, &["description", "caption", "title"]),
-    }
-}
-
-fn gallery_uploader(value: &Value, platform: Platform) -> Option<String> {
-    match platform {
-        Platform::Twitter => value
-            .get("author")
-            .and_then(|author| gallery_string(author, &["nick", "name"])),
-        _ => gallery_string(value, &["username", "owner_username", "user"]),
-    }
-}
-
-fn gallery_item_id(value: &Value, platform: Platform) -> Option<String> {
-    match platform {
-        Platform::Twitter => value
-            .get("tweet_id")
-            .and_then(Value::as_u64)
-            .map(|id| id.to_string()),
-        _ => gallery_string(
-            value,
-            &["post_shortcode", "shortcode", "post_id", "media_id", "id"],
-        ),
-    }
-}
-
-fn gallery_string(value: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| string(value, key))
+    from_gallery_json(url, platform, fields, &json)
 }
 
 fn extension_from_url(url: &str) -> String {
@@ -173,12 +144,10 @@ fn extension_from_url(url: &str) -> String {
 fn from_gallery_json(
     url: String,
     platform: Platform,
+    fields: &GalleryFields,
     json: &Value,
 ) -> Result<MediaAnalysis, String> {
-    let (name, slug) = match platform {
-        Platform::Twitter => ("X", "twitter"),
-        _ => ("Instagram", "instagram"),
-    };
+    let (name, slug) = (fields.name, fields.slug);
     let records = json.as_array().ok_or("圖片下載引擎回傳格式不正確。")?;
     let mut gallery_metadata: Option<&Value> = None;
     let mut items = Vec::new();
@@ -189,19 +158,7 @@ fn from_gallery_json(
         let kind = record.first().and_then(Value::as_i64).unwrap_or_default();
         let metadata = record.get(2).or_else(|| record.get(1));
         match kind {
-            -1 => {
-                engine_error = metadata.and_then(|value| match platform {
-                    // The message alone can be as vague as "'result'".
-                    Platform::Twitter => Some(
-                        ["error", "message"]
-                            .iter()
-                            .filter_map(|key| string(value, key))
-                            .collect::<Vec<_>>()
-                            .join(": "),
-                    ),
-                    _ => gallery_string(value, &["message", "error"]),
-                });
-            }
+            -1 => engine_error = metadata.and_then(fields.error),
             2 => gallery_metadata = metadata,
             3 => {
                 index += 1;
@@ -209,7 +166,7 @@ fn from_gallery_json(
                     continue;
                 };
                 let metadata = record.get(2).unwrap_or(json);
-                let extension = gallery_string(metadata, &["extension", "ext"])
+                let extension = first_text(metadata, &["extension", "ext"])
                     .unwrap_or_else(|| extension_from_url(media_url));
                 let media_type =
                     if matches!(extension.as_str(), "mp4" | "webm" | "mov" | "m4v" | "mkv") {
@@ -217,14 +174,14 @@ fn from_gallery_json(
                     } else {
                         "image"
                     };
-                let id = gallery_item_id(metadata, platform)
+                let id = (fields.item_id)(metadata)
                     .unwrap_or_else(|| format!("{slug}-{index}"));
-                let title = gallery_title(metadata, platform)
+                let title = (fields.title)(metadata)
                     .unwrap_or_else(|| format!("{name} 媒體 {index}"));
                 let thumbnail = if media_type == "image" {
                     Some(media_url.to_string())
                 } else {
-                    gallery_string(metadata, &["thumbnail", "display_url"])
+                    first_text(metadata, &["thumbnail", "display_url"])
                 };
                 items.push(MediaItem {
                     index,
@@ -245,10 +202,10 @@ fn from_gallery_json(
             .unwrap_or_else(|| format!("這個 {name} 網址沒有可下載的圖片或影片。")));
     }
     let metadata = gallery_metadata.unwrap_or(json);
-    let title = gallery_title(metadata, platform)
+    let title = (fields.title)(metadata)
         .or_else(|| items.first().map(|item| item.title.clone()))
         .unwrap_or_else(|| format!("{name} 貼文"));
-    let uploader = gallery_uploader(metadata, platform);
+    let uploader = (fields.uploader)(metadata);
     let thumbnail = items.first().and_then(|item| item.thumbnail.clone());
     Ok(MediaAnalysis {
         url,
@@ -261,21 +218,12 @@ fn from_gallery_json(
         is_carousel: items.len() > 1,
         items,
         qualities: Vec::new(),
-        supported_outputs: vec![OutputFormat::Original],
+        supported_outputs: platform.adapter().supported_outputs().to_vec(),
     })
 }
 
-fn string(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 fn media_item(index: usize, value: &Value) -> MediaItem {
-    let ext = string(value, "ext").unwrap_or_default();
+    let ext = text(value, "ext").unwrap_or_default();
     let media_type = if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
         "image"
     } else if value
@@ -290,10 +238,10 @@ fn media_item(index: usize, value: &Value) -> MediaItem {
     };
     MediaItem {
         index,
-        id: string(value, "id").unwrap_or_else(|| "media".into()),
-        title: string(value, "title").unwrap_or_else(|| "未命名媒體".into()),
+        id: text(value, "id").unwrap_or_else(|| "media".into()),
+        title: text(value, "title").unwrap_or_else(|| "未命名媒體".into()),
         media_type: media_type.into(),
-        thumbnail: string(value, "thumbnail"),
+        thumbnail: text(value, "thumbnail"),
         duration_seconds: value.get("duration").and_then(Value::as_f64),
     }
 }
@@ -362,7 +310,7 @@ fn from_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnaly
             estimated_bytes,
         })
         .collect();
-    let title = string(json, "title")
+    let title = text(json, "title")
         .or_else(|| items.first().map(|i| i.title.clone()))
         .unwrap_or_else(|| "未命名媒體".into());
     Ok(MediaAnalysis {
@@ -370,26 +318,26 @@ fn from_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnaly
         platform,
         patreon_version: None,
         title,
-        thumbnail: string(json, "thumbnail")
+        thumbnail: text(json, "thumbnail")
             .or_else(|| items.first().and_then(|i| i.thumbnail.clone())),
-        uploader: string(json, "uploader").or_else(|| string(json, "channel")),
+        uploader: text(json, "uploader").or_else(|| text(json, "channel")),
         duration_seconds: json.get("duration").and_then(Value::as_f64),
         is_carousel: items.len() > 1,
         items,
         qualities,
-        supported_outputs: match platform {
-            Platform::Patreon => vec![OutputFormat::Mp4],
-            Platform::Youtube | Platform::Web => {
-                vec![OutputFormat::Mp4, OutputFormat::Mp3, OutputFormat::Original]
-            }
-            Platform::Instagram | Platform::Twitter => vec![OutputFormat::Original],
-        },
+        supported_outputs: platform.adapter().supported_outputs().to_vec(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::OutputFormat;
+
+    fn from_gallery_json(url: String, platform: Platform, json: &Value) -> Result<MediaAnalysis, String> {
+        super::from_gallery_json(url, platform, platform.adapter().gallery().unwrap(), json)
+    }
+
     #[test]
     fn maps_video_and_qualities() {
         let json: Value = serde_json::json!({"id":"x","title":"Demo","duration":10.0,"formats":[
@@ -399,6 +347,17 @@ mod tests {
         assert_eq!(result.qualities.len(), 2);
         assert_eq!(result.items[0].media_type, "video");
         assert_eq!(result.supported_outputs.len(), 3);
+    }
+    #[test]
+    fn only_unfinished_streams_count_as_live() {
+        for status in ["is_live", "is_upcoming", "post_live"] {
+            assert!(is_live(&serde_json::json!({"live_status": status})), "{status}");
+        }
+        assert!(is_live(&serde_json::json!({"is_live": true})));
+        for status in ["was_live", "not_live"] {
+            assert!(!is_live(&serde_json::json!({"is_live": false, "live_status": status})), "{status}");
+        }
+        assert!(!is_live(&serde_json::json!({})));
     }
     #[test]
     fn maps_carousel() {

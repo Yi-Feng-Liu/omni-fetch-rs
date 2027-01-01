@@ -9,97 +9,18 @@ pub fn friendly_error_for_request(
     if text.contains("drm") {
         return "此影片受到 DRM 保護，Omni Fetch 不支援下載或繞過保護。".into();
     }
-    if platform == Platform::Patreon {
-        if text.contains("cookie")
-            && [
-                "decrypt",
-                "could not copy",
-                "permission",
-                "invalid",
-                "failed to load",
-                "does not look like",
-            ]
+    platform
+        .adapter()
+        .explain_error(&text, has_source_page)
+        .unwrap_or_else(|| friendly_error(stderr))
+}
+
+/// The login source itself could not be read, whatever the platform.
+pub fn is_cookie_problem(text: &str) -> bool {
+    text.contains("cookie")
+        && ["decrypt", "could not copy", "permission", "invalid", "failed to load", "does not look like"]
             .iter()
             .any(|reason| text.contains(reason))
-        {
-            return friendly_error(stderr);
-        }
-        if text.contains("does not have access")
-            || text.contains("do not have access")
-            || [
-                "login required",
-                "401",
-                "authenticationerror",
-                "redirect to login",
-                "patron-only",
-                "sign in",
-            ]
-            .iter()
-            .any(|reason| text.contains(reason))
-        {
-            return "這篇 Patreon 貼文需要觀看權限。請在設定中選擇已登入且可觀看該貼文的登入來源。"
-                .into();
-        }
-        if [
-            "no supported media found",
-            "no video formats",
-            "unsupported url",
-            "no suitable extractor",
-        ]
-        .iter()
-        .any(|reason| text.contains(reason))
-        {
-            return "這篇 Patreon 貼文沒有可解析的影片。".into();
-        }
-        if ["403", "forbidden", "cloudflare"]
-            .iter()
-            .any(|reason| text.contains(reason))
-        {
-            return "Patreon 或影片伺服器拒絕存取。請確認登入來源後重新分析。".into();
-        }
-        return "無法讀取 Patreon 影片。請確認網路連線，或更新下載引擎後再試。".into();
-    }
-    if platform == Platform::Twitter {
-        let mentions = |reasons: &[&str]| reasons.iter().any(|reason| text.contains(reason));
-        // Post IDs can contain any digits, so status codes only count with their reason text.
-        if mentions(&["rate limit", "too many requests"]) {
-            return "X 暫時限制了存取次數，請稍候幾分鐘再試，或在設定中選擇登入來源。".into();
-        }
-        let cookie_file_problem = text.contains("cookie")
-            && mentions(&["decrypt", "could not copy", "permission", "invalid", "failed to load", "does not look like"]);
-        if !cookie_file_problem {
-            if mentions(&[
-                "authrequired", "authenticationerror", "authorizationerror", "authenticated cookies",
-                "401 unauthorized", "403 forbidden", "login", "log in", "protected", "nsfw", "age-restricted",
-            ]) {
-                return "這則 X 貼文需要登入才能觀看，或目前帳號沒有權限。請在設定中選擇已登入 X 的登入來源。"
-                    .into();
-            }
-            if mentions(&["keyerror", "notfounderror", "not found", "unavailable", "suspended", "deleted"])
-                && !text.contains("ffmpeg")
-            {
-                return "無法讀取這則 X 貼文。它可能已刪除、不存在或需要登入。".into();
-            }
-        }
-    }
-    if platform == Platform::Web
-        && (text.contains("403")
-            || text.contains("forbidden")
-            || text.contains("cloudflare anti-bot"))
-    {
-        return if has_source_page {
-            "網站仍拒絕存取。請確認來源頁網址與 Cookie 有效，或改用瀏覽器匯出的 cookies.txt。"
-                .into()
-        } else {
-            "網站拒絕直接存取。請在「來源頁網址」填入實際播放影片的網頁後重試。".into()
-        };
-    }
-    if platform == Platform::Web
-        && (text.contains("unsupported url") || text.contains("no suitable extractor"))
-    {
-        return "無法從這個網頁找出影片；請改貼播放器使用的 .m3u8 播放清單網址。".into();
-    }
-    friendly_error(stderr)
 }
 
 pub fn friendly_error(stderr: &str) -> String {
@@ -108,7 +29,7 @@ pub fn friendly_error(stderr: &str) -> String {
         || text.contains("authenticationerror")
         || text.contains("401 unauthorized")
     {
-        "Instagram 需要有效登入。請在設定中選擇最新匯出的 cookies.txt。".into()
+        "這個網站需要有效登入。請在設定中為此平台選擇最新匯出的 cookies.txt。".into()
     } else if text.contains("cookie")
         && (text.contains("decrypt")
             || text.contains("could not copy")
@@ -194,6 +115,13 @@ mod tests {
         assert!(!explain("timed out: https://x.com/user/status/4294034011").contains("登入"));
         assert!(explain("429 Too Many Requests").contains("稍候"));
         assert!(explain("could not copy Chrome cookie database").contains("Cookie"));
+    }
+    #[test]
+    fn names_instagram_only_for_instagram() {
+        let explain = |platform| friendly_error_for_request("HTTP Error 401 Unauthorized", platform, false);
+        assert!(explain(Platform::Instagram).contains("Instagram 需要有效登入"));
+        assert!(explain(Platform::Youtube).contains("需要有效登入"));
+        assert!(!explain(Platform::Youtube).contains("Instagram"));
     }
     #[test]
     fn maps_cookie_failure() {

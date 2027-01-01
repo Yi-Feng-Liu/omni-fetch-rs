@@ -119,6 +119,18 @@ mod tests {
     }
 
     #[test]
+    fn keeps_known_settings_next_to_unknown_platforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"outputDirectory":"D:\\out","platformMode":"future","logins":{"future":{"browserSource":"oauth"},"youtube":{"browserSource":"cookiesFile","cookieFilePath":"yt.txt"}},"noticeAccepted":true}"#).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.output_directory, "D:\\out");
+        assert!(loaded.notice_accepted);
+        assert_eq!(loaded.platform_mode, Platform::default());
+        assert_eq!(loaded.logins.into_iter().collect::<Vec<_>>(), [(Platform::Youtube, cookies(Path::new("yt.txt")))]);
+    }
+
+    #[test]
     fn a_missing_cookie_file_only_blocks_its_own_change() {
         let dir = tempfile::tempdir().unwrap();
         let missing = cookies(&dir.path().join("gone.txt"));

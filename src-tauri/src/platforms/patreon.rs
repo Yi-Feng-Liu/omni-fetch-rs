@@ -1,7 +1,8 @@
+use super::{mentions, PlatformAdapter};
 use crate::{
     analysis::probe_video,
-    models::{AnalyzeRequest, BrowserSource, PatreonVersion, Platform},
-    validation::patreon_post_id,
+    errors::is_cookie_problem,
+    models::{AnalyzeRequest, BrowserSource, OutputFormat, PatreonVersion, Platform},
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -11,6 +12,61 @@ use url::Url;
 pub(crate) const REFERER: &str = "https://www.patreon.com/";
 const NO_VIDEO: &str = "這篇 Patreon 貼文沒有可解析的影片。";
 pub(crate) const NO_PREVIEW: &str = "這篇 Patreon 貼文目前沒有可播放的影片預覽，請重新分析。";
+
+pub struct Patreon;
+
+impl PlatformAdapter for Patreon {
+    fn supported_outputs(&self) -> &'static [OutputFormat] {
+        &[OutputFormat::Mp4]
+    }
+
+    fn canonicalize(&self, mut url: Url) -> Result<Url, String> {
+        if post_id(&url).is_none() {
+            return Err("請貼上單篇 Patreon 影片貼文的網址。".into());
+        }
+        let _ = url.set_scheme("https");
+        url.set_fragment(None);
+        Ok(url)
+    }
+
+    fn explain_error(&self, text: &str, _has_source_page: bool) -> Option<String> {
+        if is_cookie_problem(text) {
+            return None;
+        }
+        let message = if mentions(text, &[
+            "does not have access", "do not have access", "login required", "401",
+            "authenticationerror", "redirect to login", "patron-only", "sign in",
+        ]) {
+            "這篇 Patreon 貼文需要觀看權限。請在設定中選擇已登入且可觀看該貼文的登入來源。"
+        } else if mentions(text, &[
+            "no supported media found", "no video formats", "unsupported url", "no suitable extractor",
+        ]) {
+            NO_VIDEO
+        } else if mentions(text, &["403", "forbidden", "cloudflare"]) {
+            "Patreon 或影片伺服器拒絕存取。請確認登入來源後重新分析。"
+        } else {
+            "無法讀取 Patreon 影片。請確認網路連線，或更新下載引擎後再試。"
+        };
+        Some(message.into())
+    }
+}
+
+pub fn post_id(url: &Url) -> Option<&str> {
+    if !matches!(url.host_str(), Some("patreon.com" | "www.patreon.com")) || url.port().is_some() {
+        return None;
+    }
+    let segments: Vec<_> = url.path().strip_prefix('/')?.trim_end_matches('/').split('/').collect();
+    let slug = match segments.as_slice() {
+        ["posts", slug] => *slug,
+        [creator, "posts", slug] if !creator.is_empty() => *slug,
+        _ => return None,
+    };
+    if !slug.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+        return None;
+    }
+    let id = slug.rsplit('-').next()?;
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+}
 
 pub(crate) struct Preview {
     pub manifest: Url,
@@ -96,7 +152,7 @@ fn contains_video(info: &Value) -> bool {
 }
 
 pub(crate) async fn fetch_preview(post: &Url) -> Result<Option<Preview>, String> {
-    let id = patreon_post_id(post).ok_or("Patreon 網址缺少有效的貼文識別碼。")?;
+    let id = post_id(post).ok_or("Patreon 網址缺少有效的貼文識別碼。")?;
     let endpoint = format!("{REFERER}api/posts/{id}");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))

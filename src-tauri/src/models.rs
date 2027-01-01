@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -9,13 +9,6 @@ pub enum Platform {
     Patreon,
     Twitter,
     Web,
-}
-
-impl Platform {
-    /// Platforms handled by gallery-dl; the others use yt-dlp.
-    pub fn uses_gallery(self) -> bool {
-        matches!(self, Self::Instagram | Self::Twitter)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,12 +163,34 @@ pub struct LoginSource {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub output_directory: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_platform")]
     pub platform_mode: Platform,
     /// Login chosen for each platform; a missing platform uses no login.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_logins")]
     pub logins: BTreeMap<Platform, LoginSource>,
     pub notice_accepted: bool,
+}
+
+/// Skips platforms this version does not know, so settings written by a newer version stay usable.
+fn known_logins<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Platform, LoginSource>, D::Error> {
+    let logins = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(logins
+        .into_iter()
+        .filter_map(|(platform, login)| {
+            Some((
+                serde_json::from_value(platform.into()).ok()?,
+                serde_json::from_value(login).ok()?,
+            ))
+        })
+        .collect())
+}
+
+/// Falls back to the default mode when a newer version saved one this version does not know.
+fn known_platform<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Platform, D::Error> {
+    let platform = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(platform).unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize)]

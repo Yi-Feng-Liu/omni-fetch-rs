@@ -1,7 +1,7 @@
 mod analysis;
 mod errors;
 mod models;
-mod patreon;
+mod platforms;
 mod progress;
 mod queue;
 mod settings;

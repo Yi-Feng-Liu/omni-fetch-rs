@@ -4,11 +4,11 @@ use crate::{
         BrowserSource, DownloadRequest, DownloadTask, OutputFormat, PatreonVersion, Platform,
         ProgressEvent, TaskStatus,
     },
-    patreon,
+    platforms::{patreon, platform_for_url, web},
     progress::{parse_line, EngineLine, ParsedProgress},
     tools,
     validation::{
-        patreon_post_id, platform_for_url, resolve_web_media_url, safe_title, validate_cookie_file,
+        safe_title, validate_cookie_file,
         validate_media_url, validate_output_directory, validate_output_filename, validate_source_page_url,
     },
 };
@@ -142,16 +142,13 @@ pub async fn enqueue(
         if request.patreon_version.is_none() {
             return Err("請先分析 Patreon 貼文，再加入下載佇列。".into());
         }
-        if request.output_format != OutputFormat::Mp4 {
-            return Err("Patreon 影片支援 MP4 輸出。".into());
-        }
     } else {
         request.patreon_version = None;
     }
     request.platform = platform;
     if platform == Platform::Web {
         let source_page_url = validate_source_page_url(request.source_page_url.as_deref())?;
-        let (media_url, source_page_url) = resolve_web_media_url(canonical_url, source_page_url)?;
+        let (media_url, source_page_url) = web::resolve_media_url(canonical_url, source_page_url);
         request.url = media_url.to_string();
         request.source_page_url = source_page_url;
     } else {
@@ -175,8 +172,8 @@ pub async fn enqueue(
             .ok_or("請先選擇 cookies.txt 檔案。")?;
         request.cookie_file_path = Some(validate_cookie_file(path)?.to_string_lossy().to_string());
     }
-    if platform.uses_gallery() && request.output_format != OutputFormat::Original {
-        return Err("Instagram 與 X 內容僅支援原始格式。".into());
+    if !platform.adapter().supported_outputs().contains(&request.output_format) {
+        return Err("這個平台不支援選擇的輸出格式。".into());
     }
     if let Some(height) = request.quality_height {
         if !(144..=4320).contains(&height) {
@@ -332,7 +329,7 @@ fn ytdlp_download_args(
         output_dir.join(format!("{}.%(ext)s", filename.replace('%', "%%")))
     } else if preview_manifest.is_some() {
         let post = validate_media_url(&request.url, Platform::Patreon)?;
-        let id = patreon_post_id(&post).ok_or("Patreon 網址缺少有效的貼文識別碼。")?;
+        let id = patreon::post_id(&post).ok_or("Patreon 網址缺少有效的貼文識別碼。")?;
         let title = safe_title(request.title.as_deref().unwrap_or("Patreon 貼文")).replace('%', "%%");
         output_dir.join(format!("{title} [{id}]-preview.%(ext)s"))
     } else if request.output_format == OutputFormat::Mp4 {
